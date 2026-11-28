@@ -10,7 +10,7 @@
 //
 // Nothing in this file executes code from the repo or its dependencies.
 
-import { open, rename, readdir, stat } from 'node:fs/promises'
+import { open, rename, readdir, stat, mkdtemp } from 'node:fs/promises'
 import path from 'node:path'
 import { run, cleanEnv } from '../proc.js'
 import { DOWNLOAD_EXEC } from './content.js'
@@ -148,6 +148,18 @@ function classifyResolved(resolved) {
   return 'nonregistry'
 }
 
+/** Count where one npm lockfile entry downloads from, and how it is pinned. */
+function tallyNpmEntry(t, name, p) {
+  if (p.link || p.bundled || p.inBundle) return
+  // npm v1 lockfiles put tarball/git URLs in "version".
+  const where = typeof p.resolved === 'string' ? p.resolved : (typeof p.version === 'string' && /^[a-z+]+:/.test(p.version) ? p.version : null)
+  const kind = classifyResolved(where)
+  if (kind) note(t, kind, `${name}@${p.version ?? '?'} → ${where.slice(0, 120)}`)
+  if (kind === 'git') return // git dependencies are pinned by commit, not by an integrity hash
+  if (where && !p.integrity) t.noIntegrity++
+  else if (p.integrity && !/sha(256|384|512)-/.test(p.integrity)) t.sha1Only++
+}
+
 const newTally = () => ({ insecure: [], oldRegistryHttp: [], nonregistry: [], git: [], odd: [], noIntegrity: 0, sha1Only: 0 })
 const note = (t, kind, label) => { t[kind].push(t[kind].length < 5 ? label : null) }
 
@@ -186,14 +198,7 @@ export async function lockfileChecks(root, findings, rel = '') {
     }
     for (const [name, p] of entries) {
       names.add(name)
-      if (p.link || p.bundled || p.inBundle) continue
-      // npm v1 lockfiles put tarball/git URLs in "version".
-      const where = typeof p.resolved === 'string' ? p.resolved : (typeof p.version === 'string' && /^[a-z+]+:/.test(p.version) ? p.version : null)
-      const kind = classifyResolved(where)
-      if (kind) note(t, kind, `${name}@${p.version ?? '?'} → ${where.slice(0, 120)}`)
-      if (kind === 'git') continue // git dependencies are pinned by commit, not by an integrity hash
-      if (where && !p.integrity) t.noIntegrity++
-      else if (p.integrity && !/sha(256|384|512)-/.test(p.integrity)) t.sha1Only++
+      tallyNpmEntry(t, name, p)
     }
     tally(label(lockName), t)
   }
@@ -272,22 +277,30 @@ const osvLockfileArg = rel => {
   return `${OSV_PARSE_AS.get(foldPath(base)) ?? (isRequirements(base) ? 'requirements.txt' : base)}:${rel}`
 }
 
-/** Find lockfiles (not inside node_modules), shallowest first, for OSV. */
-async function findLockfiles(root, depth = 4) {
-  const out = []
-  const queue = [['', depth]]
-  while (queue.length) {
-    const [rel, d] = queue.shift() // breadth-first: the root lockfile always comes first
+const MAX_WALK_ENTRIES = 400_000 // the same budget the content checks use
+
+/**
+ * Find lockfiles and manifests (not inside node_modules or .git), shallowest first, for OSV. Every folder
+ * is searched, however deep; `incomplete` says why the search stopped early, if it did.
+ * @returns {Promise<{files: string[], incomplete: string|null}>}
+ */
+async function findLockfiles(root, { maxEntries = MAX_WALK_ENTRIES } = {}) {
+  const files = []
+  const queue = ['']
+  let entriesSeen = 0
+  for (let i = 0; i < queue.length; i++) { // breadth-first: the root lockfile always comes first
+    const rel = queue[i]
     let entries
-    try { entries = await readdir(path.join(root, rel), { withFileTypes: true }) } catch { continue }
+    try { entries = await readdir(path.join(root, rel), { withFileTypes: true }) } catch { return { files, incomplete: `the folder ${rel || '.'} could not be read` } }
     for (const e of entries) {
+      if (++entriesSeen > maxEntries) return { files, incomplete: `the repository has more than ${maxEntries} files and folders` }
       const r = rel ? `${rel}/${e.name}` : e.name
       if (e.isDirectory()) {
-        if (d > 0 && !['node_modules', '.git', 'vendor', '.venv', 'venv'].includes(foldPath(e.name))) queue.push([r, d - 1])
-      } else if (e.isFile() && (OSV_PARSE_AS.has(foldPath(e.name)) || isRequirements(e.name))) out.push(r)
+        if (!['node_modules', '.git'].includes(foldPath(e.name))) queue.push(r)
+      } else if (e.isFile() && (OSV_PARSE_AS.has(foldPath(e.name)) || isRequirements(e.name))) files.push(r)
     }
   }
-  return out
+  return { files, incomplete: null }
 }
 
 function cvssBucket(score) {
@@ -399,10 +412,16 @@ async function lifecycleFindings(dir, rel, pkg, findings, pkgName = 'package.jso
   }
 }
 
-const workspaceGlobs = pkg => (Array.isArray(pkg.workspaces) ? pkg.workspaces : Array.isArray(pkg.workspaces?.packages) ? pkg.workspaces.packages : [])
-  .filter(g => typeof g === 'string' && !g.includes('..') && !g.startsWith('/') && !g.startsWith('!')).slice(0, 50)
+const MAX_WORKSPACE_GLOBS = 50
+const MAX_WORKSPACE_DIRS = 200
+const allWorkspaceGlobs = pkg => (Array.isArray(pkg.workspaces) ? pkg.workspaces : Array.isArray(pkg.workspaces?.packages) ? pkg.workspaces.packages : [])
+  .filter(g => typeof g === 'string' && !g.includes('..') && !g.startsWith('/') && !g.startsWith('!'))
+const workspaceGlobs = pkg => allWorkspaceGlobs(pkg).slice(0, MAX_WORKSPACE_GLOBS)
 
-/** Workspace folders listed in package.json ("packages/*" style globs, one level). */
+/**
+ * Workspace folders listed in package.json ("packages/*" style globs, one level). `capped` when there were
+ * more patterns or folders than are checked, so the caller can report the check as incomplete.
+ */
 async function workspaceDirs(root, pkg) {
   const out = []
   for (const g of workspaceGlobs(pkg)) {
@@ -411,7 +430,7 @@ async function workspaceDirs(root, pkg) {
       try { for (const e of await readdir(path.join(root, base), { withFileTypes: true })) if (e.isDirectory()) out.push(`${base}/${e.name}`) } catch { /* missing */ }
     } else if (!g.includes('*')) out.push(g.replace(/^\.\//, '').replace(/\/$/, ''))
   }
-  return out.slice(0, 200)
+  return { dirs: out.slice(0, MAX_WORKSPACE_DIRS), capped: allWorkspaceGlobs(pkg).length > MAX_WORKSPACE_GLOBS || out.length > MAX_WORKSPACE_DIRS }
 }
 
 /** Does a folder match any of the root's workspace globs ("packages/*", "apps/**", "tools/x/")? */
@@ -423,40 +442,38 @@ function workspaceMatcher(pkgs) {
   return rel => res.some(re => re.test(rel))
 }
 
-const MAX_NESTED_DEPTH = 5
 const MAX_NESTED_PACKAGES = 100
 const MAX_NESTED_DIRS = 20000
 
 /**
- * Every folder (up to 5 deep, outside node_modules and .git) with a package.json or an npm lockfile,
- * breadth-first. `capped` is set when there were more package.json files (or folders) than are checked.
+ * Every folder (however deep, outside node_modules and .git) with a package.json or an npm lockfile,
+ * breadth-first. `capped` is set when there were more package.json files or folders than are checked, or
+ * a folder couldn't be read: then some projects may not have been looked at.
  */
 async function findNpmProjects(root) {
   const projects = []
   const lockDirs = []
   let capped = false
-  let level = ['']
   let dirs = 0
-  for (let depth = 1; level.length && depth <= MAX_NESTED_DEPTH; depth++) {
-    const next = []
-    for (const rel of level) {
-      let entries
-      try { entries = await readdir(path.join(root, rel), { withFileTypes: true }) } catch { continue }
-      for (const e of entries) {
-        if (!e.isDirectory() || e.name === '.git' || foldPath(e.name) === 'node_modules') continue
-        if (++dirs > MAX_NESTED_DIRS) { capped = true; break }
-        next.push(rel ? `${rel}/${e.name}` : e.name)
-      }
-    }
-    for (const rel of next) {
-      const names = await readdir(path.join(root, rel)).catch(() => [])
+  const queue = ['']
+  for (let i = 0; i < queue.length; i++) {
+    const rel = queue[i]
+    let entries
+    try { entries = await readdir(path.join(root, rel), { withFileTypes: true }) } catch { capped = true; continue }
+    if (rel) {
+      const names = entries.map(e => e.name)
       if (variantsOf(names, 'package.json').length) {
         if (projects.length >= MAX_NESTED_PACKAGES) capped = true
         else projects.push(rel)
       }
       if (variantsOf(names, 'package-lock.json').length || variantsOf(names, 'npm-shrinkwrap.json').length) lockDirs.push(rel)
     }
-    level = next
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === '.git' || foldPath(e.name) === 'node_modules') continue
+      if (++dirs > MAX_NESTED_DIRS) { capped = true; break }
+      queue.push(rel ? `${rel}/${e.name}` : e.name)
+    }
+    if (dirs > MAX_NESTED_DIRS) break
   }
   return { projects, lockDirs, capped }
 }
@@ -519,20 +536,32 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where) {
  * All dependency checks. Mutates nothing outside `root`.
  * @returns {Promise<{kind: string, lockfile: string|null, generatedLockfile: boolean, installed: boolean, osv: object}>}
  */
-export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', skipInstall = false, dryRun = false } = {}) {
+export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', npmBin = 'npm', skipInstall = false, dryRun = false } = {}) {
   const ioc = iocIndex()
   const pm = { kind: 'none', lockfile: null, generatedLockfile: false, analysisLockfile: false, installed: false, osv: null }
 
   // 1. Project config that changes how package managers behave. Read it, report it, then move it out of
   //    the way. Names are folded the way macOS and Windows compare them (".NPMRC" is ".npmrc" there), and
   //    every spelling present is checked.
+  //    "Out of the way" means out of the repo: into a new, empty folder next to it (same filesystem, so the
+  //    move can't fail for that reason). The repo can't have committed anything there. Whatever happens,
+  //    the config names are checked again afterwards, and if one is still in the repo npm is never run.
   const rootEntries = await readdir(root).catch(() => [])
   const spellings = name => variantsOf(rootEntries, name)
+  let quarantine = null
+  let moved = 0
+  const moveAside = async rc => {
+    if (dryRun) return
+    try {
+      quarantine ??= await mkdtemp(path.join(path.dirname(path.resolve(root)), '.bouncer-quarantine-'))
+      await rename(path.join(root, rc), path.join(quarantine, `${moved++}-${rc}`))
+    } catch { /* checked below: a config file that is still in the repo stops the install */ }
+  }
   for (const lower of ['.npmrc', '.yarnrc', '.yarnrc.yml']) for (const rc of spellings(lower)) {
     const text = await readText(path.join(root, rc), MAX_CONFIG_BYTES, { findings, label: rc })
     if (text === null) {
       // Too large (reported) or unreadable: still never let the sandbox's own npm read it.
-      if (lower !== '.yarnrc.yml' && !dryRun) await rename(path.join(root, rc), path.join(root, `${rc}.bouncer-disabled`)).catch(() => {})
+      if (lower !== '.yarnrc.yml') await moveAside(rc)
       continue
     }
     if (lower === '.yarnrc') {
@@ -591,8 +620,12 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
         title: 'Some packages come from a third-party registry',
         detail: 'Packages in these scopes are downloaded from another server (common for paid packages like Font Awesome Pro). Make sure you recognize it.' })
     }
-    if (!dryRun) await rename(path.join(root, rc), path.join(root, `${rc}.bouncer-disabled`)).catch(() => {})
+    await moveAside(rc)
   }
+  // npm reads .npmrc (and, through yarn-compatible settings, .yarnrc) from the project folder. If any
+  // spelling of either is still there, or can't be checked, the sandbox's npm would use the repo's settings.
+  const after = dryRun ? [] : await readdir(root).catch(() => null)
+  const configLeft = after === null ? ['.npmrc (the repo folder could not be listed again)'] : ['.npmrc', '.yarnrc'].flatMap(n => variantsOf(after, n))
   // pnpm runs .pnpmfile.cjs on every install, even with --ignore-scripts; bunfig.toml can preload scripts.
   for (const pnpmfile of [...spellings('.pnpmfile.cjs'), ...spellings('.pnpmfile.mjs')]) {
     const t = (await readText(path.join(root, pnpmfile), MAX_CONFIG_BYTES, { findings, label: pnpmfile })) ?? ''
@@ -628,7 +661,9 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   const isWorkspace = workspaceMatcher(rootPkgs.map(([, p]) => p))
   const found = await findNpmProjects(root)
-  const wsListed = (await Promise.all(rootPkgs.map(([, p]) => workspaceDirs(root, p)))).flat()
+  const wsResults = await Promise.all(rootPkgs.map(([, p]) => workspaceDirs(root, p)))
+  const wsListed = wsResults.flatMap(w => w.dirs)
+  if (wsResults.some(w => w.capped)) found.capped = true
   const projectDirs = [...new Set([...found.projects, ...wsListed])].filter(Boolean)
   const nested = [] // { rel, workspace, hasDeps }
   for (const rel of projectDirs) {
@@ -643,8 +678,8 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   if (found.capped) {
     findings.add({ id: 'DEP-NESTED-PROJECT', severity: 'medium', evidence: `first ${MAX_NESTED_PACKAGES} checked`,
-      title: `More than ${MAX_NESTED_PACKAGES} package.json files (or a very deep tree): only the first ones were checked`,
-      detail: `Install scripts were checked in the ${MAX_NESTED_PACKAGES} shallowest package.json files up to ${MAX_NESTED_DEPTH} folders deep. The rest were not. Treat the result as incomplete.` })
+      title: `More than ${MAX_NESTED_PACKAGES} package.json files, ${MAX_NESTED_DIRS} folders or ${MAX_WORKSPACE_GLOBS} workspace patterns (or a folder that couldn't be read): not every project was checked`,
+      detail: `Install scripts are checked in up to ${MAX_NESTED_PACKAGES} package.json files, ${MAX_NESTED_DIRS} folders and ${MAX_WORKSPACE_GLOBS} workspace patterns (${MAX_WORKSPACE_DIRS} workspace folders). This repo has more, or a folder couldn't be read, so some projects were not looked at. Treat the result as incomplete.` })
   }
 
   // 3. Static lockfile review: the root's, then every nested npm lockfile (their install scripts run when
@@ -686,9 +721,11 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   //    project with a package.json gets an npm-resolved tree to analyze; for npm projects without a
   //    lockfile it's also the exact tree the host will install.
   let lockEntries = npmEntries
-  // Don't let the repo choose which servers the sandbox talks to: if anything would be downloaded from
-  // outside the registry (or GitHub, for git dependencies), npm isn't run at all. The lockfile findings
-  // above already say why.
+  // Don't let the repo choose which servers the sandbox talks to: if anything the repo itself declares
+  // would be downloaded from outside the registry (or GitHub, for git dependencies), npm isn't run at all.
+  // The lockfile findings above already say why. This covers the repo's own manifest and lockfile only: in
+  // a project without a lockfile, a registry package's own dependencies can still point elsewhere. Those
+  // are reported after the install, from the lockfile npm generated (egress is allowed; see #21).
   const offRegistryUrl = u => {
     const k = classifyResolved(u)
     if (k === null) return false
@@ -699,7 +736,11 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   // of each finding it keeps, and which also holds nested projects' findings).
   const offRegistry = npmEntries.some(([, e]) => e && !e.link && offRegistryUrl(e.resolved)) || rootLock.offRegistry ||
     rootUrlSpecs.some(spec => !fromGitHub(spec))
-  if (offRegistry && pkg && !skipInstall) {
+  if (configLeft.length && pkg && !skipInstall) {
+    findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', file: configLeft[0], evidence: configLeft.slice(0, 4).join(', '),
+      title: 'Dependencies were not installed in the sandbox: the project\'s npm config could not be moved aside',
+      detail: 'npm reads .npmrc from the project folder, and some settings in it (node-options, script-shell, git, scoped registries) work even with --ignore-scripts. The sandbox could not take it out of the way, so it did not run npm at all. Checksum and signature checks were skipped; install scripts were read from the lockfile where possible.' })
+  } else if (offRegistry && pkg && !skipInstall) {
     findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', title: 'Dependencies were not installed in the sandbox',
       detail: 'Some packages would be downloaded from servers outside the npm registry, so the sandbox did not contact them. Checksum and signature checks were skipped; install scripts were read from the lockfile where possible.' })
   } else if (oddSpelling.length && pkg && !skipInstall) {
@@ -707,16 +748,16 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       title: `Dependencies were not installed in the sandbox: ${oddSpelling[0]} is spelled unusually`,
       detail: 'npm on macOS and Windows reads this file as if it had the usual name; the sandbox\'s npm runs on Linux, where it doesn\'t. Installing here would have verified a different dependency tree than the one your machine would install, so checksum and signature checks were skipped. Its scripts and lockfile entries were still read.' })
   }
-  if (pkg && typeof pkg === 'object' && !skipInstall && !offRegistry && !oddSpelling.length) {
+  if (pkg && typeof pkg === 'object' && !skipInstall && !offRegistry && !oddSpelling.length && !configLeft.length) {
     const npmEnv = cleanEnv({ npm_config_ignore_scripts: 'true', npm_config_registry: REGISTRY, npm_config_audit: 'false', npm_config_fund: 'false' })
     const common = ['--ignore-scripts', '--no-audit', '--no-fund', `--registry=${REGISTRY}`, '--loglevel=error']
     const args = npmLock ? ['ci', ...common] : ['install', ...common, '--package-lock=true']
-    let r = await run('npm', args, { cwd: root, env: npmEnv, timeoutMs: 15 * 60 * 1000 })
+    let r = await run(npmBin, args, { cwd: root, env: npmEnv, timeoutMs: 15 * 60 * 1000 })
     if (r.code !== 0 && /EBADPLATFORM|EBADDEVENGINES|EBADENGINE|notsup/i.test(r.stderr)) {
       // The repo says it only installs on another OS or toolchain; check the tree anyway.
       findings.add({ id: 'DEP-PLATFORM-RESTRICTED', severity: 'low', title: 'The project refuses to install on Linux',
         detail: 'Its package.json restricts the operating system or toolchain. The sandbox installed it anyway (with --force) to check the dependencies.' })
-      r = await run('npm', [...args, '--force'], { cwd: root, env: npmEnv, timeoutMs: 15 * 60 * 1000 })
+      r = await run(npmBin, [...args, '--force'], { cwd: root, env: npmEnv, timeoutMs: 15 * 60 * 1000 })
     }
     const err = r.stderr
     if (r.code === 0) {
@@ -724,7 +765,15 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       if (!npmLock) {
         if (pm.kind === 'npm') { pm.lockfile = 'package-lock.json'; pm.generatedLockfile = true } else pm.analysisLockfile = true
         const gen = await readJson(path.join(root, 'package-lock.json'), MAX_LOCKFILE_BYTES)
-        if (gen && gen.packages) lockEntries = Object.entries(gen.packages)
+        if (gen && gen.packages && typeof gen.packages === 'object') {
+          lockEntries = Object.entries(gen.packages)
+          // The repo's own manifest only names direct dependencies, and those were checked before npm ran.
+          // Their dependencies can still come from anywhere a package's author chose; npm has downloaded
+          // them by now, but they are reported here, from the lockfile npm wrote.
+          const t = newTally()
+          for (const [key, p] of lockEntries) if (key && p && typeof p === 'object') tallyNpmEntry(t, p.name || key.split('node_modules/').pop(), p)
+          reportTally(findings, 'package-lock.json (generated in the sandbox)', t)
+        }
       }
     } else if (/EINTEGRITY|integrity checksum failed|sha512-.* integrity/i.test(err)) {
       findings.add({ id: 'DEP-INTEGRITY-MISMATCH', severity: 'critical', file: pm.lockfile, evidence: (err.match(/[^\n]*(EINTEGRITY|integrity)[^\n]*/i) || [''])[0].slice(0, 240),
@@ -753,39 +802,49 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
 
   if (pm.installed) {
     // 6a. Registry signatures and provenance attestations.
-    const sig = await run('npm', ['audit', 'signatures', '--json', `--registry=${REGISTRY}`], { cwd: root, env: cleanEnv({ npm_config_registry: REGISTRY }), timeoutMs: 5 * 60 * 1000 })
+    const sig = await run(npmBin, ['audit', 'signatures', '--json', `--registry=${REGISTRY}`], { cwd: root, env: cleanEnv({ npm_config_registry: REGISTRY }), timeoutMs: 5 * 60 * 1000 })
     let sigData = null
-    try { sigData = JSON.parse(sig.stdout) } catch { /* handled below */ }
-    if (sigData && Array.isArray(sigData.invalid) && sigData.invalid.length) {
-      findings.add({ id: 'DEP-SIGNATURE-INVALID', severity: 'critical', evidence: sigData.invalid.slice(0, 5).map(p => `${p.name}@${p.version}`).join(', '),
+    if (!sig.truncated && !sig.timedOut) { try { sigData = JSON.parse(sig.stdout) } catch { /* handled below */ } }
+    // Only a complete answer in the expected shape counts. Cut-off output, an error object or anything
+    // else means the signatures were not checked, whatever npm's exit code was.
+    const answered = sigData && typeof sigData === 'object' && !Array.isArray(sigData) && !sigData.error && Array.isArray(sigData.invalid)
+    if (answered && sigData.invalid.length) {
+      findings.add({ id: 'DEP-SIGNATURE-INVALID', severity: 'critical', evidence: sigData.invalid.slice(0, 5).map(p => `${p?.name}@${p?.version}`).join(', '),
         title: `${sigData.invalid.length} package(s) have an invalid registry signature`,
         detail: 'The npm registry signs every package. An invalid signature means what you downloaded is not what the registry published.' })
-    } else if (!sigData && sig.code !== 0 && !/no dependencies to audit/i.test(sig.stderr)) {
-      findings.add({ id: 'DEP-SIGNATURES-UNCHECKED', severity: 'low', title: 'Registry signatures could not be checked', evidence: sig.stderr.trim().split('\n').pop()?.slice(0, 200) })
+    } else if (!answered && !/no dependencies to audit/i.test(`${sig.stderr}\n${typeof sigData?.error?.summary === 'string' ? sigData.error.summary : ''}`)) {
+      const why = sig.timedOut ? 'timed out' : sig.truncated ? 'its output was too large' : sigData?.error ? String(sigData.error.summary ?? sigData.error.code ?? 'npm reported an error') : (sig.stderr.trim().split('\n').pop() || 'unexpected output')
+      findings.add({ id: 'DEP-SIGNATURES-UNCHECKED', severity: 'low', title: 'Registry signatures could not be checked', evidence: why.slice(0, 200),
+        detail: '`npm audit signatures` did not give a complete answer, so nothing confirmed the installed packages are the ones the registry published. Treat the result as incomplete.' })
     }
   }
 
-  // 6b. Every dependency install script npm would run. npm only runs scripts for lockfile entries marked
-  //     hasInstallScript (including implicit node-gyp builds), so that flag is the source of truth, and
-  //     the script text comes from the package's own package.json. Platform-specific packages that weren't
-  //     installed in the sandbox are still listed.
+  // 6b. Every dependency install script npm would run. The script text comes from each package's own
+  //     package.json, and every package whose package.json is here (installed in the sandbox, or committed)
+  //     is read, whatever its lockfile entry says: a lockfile is just a file in the repo, and an entry
+  //     that leaves out hasInstallScript must not hide a real install script. Packages that weren't
+  //     installed (other platforms, nested projects) fall back to the lockfile's hasInstallScript flag.
   //     Nested projects' lockfiles count too: their install scripts run when you install that project.
   const known = []
   for (const [base, key, entry] of [...lockEntries.map(([k, e]) => ['', k, e]), ...nestedEntries]) {
-    if (!key || !entry || entry.hasInstallScript !== true || entry.link) continue
+    if (!key || !entry || typeof entry !== 'object' || entry.link) continue
+    const flagged = entry.hasInstallScript === true
     const name = entry.name || key.split('node_modules/').pop()
     const fromRegistry = typeof entry.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(entry.resolved)
-    const dpkg = /^[\w@./-]+$/.test(key) && !key.includes('..') ? await readJson(path.join(root, base, key, 'package.json')) : null
+    const dpkg = /^[\w@./-]+$/.test(key) && !key.includes('..') && key.split('/').includes('node_modules') ? await readJson(path.join(root, base, key, 'package.json')) : null
+    if (!flagged && !dpkg) continue
     const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : null
     const cmd = s ? DEP_LIFECYCLE.filter(k => typeof s[k] === 'string').map(k => `${k}: ${s[k]}`).join(' ; ') : ''
     const gyp = !cmd && dpkg ? await readText(path.join(root, base, key, 'binding.gyp')) : null
+    if (!flagged && !cmd && gyp === null) continue // installed, and really has no install script
+    const unmarked = !flagged
     const shown = cmd || (gyp !== null ? 'node-gyp rebuild (implicit, from binding.gyp)' : '')
     const dangerous = DOWNLOAD_EXEC.test(cmd) || (gyp !== null && /<!@?\(/.test(gyp))
-    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && !dangerous) { known.push(`${name}@${entry.version}`); continue }
+    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && !dangerous && !unmarked) { known.push(`${name}@${entry.version}`); continue }
     findings.add({
       id: dangerous ? 'DEP-INSTALL-SCRIPT-DANGEROUS' : 'DEP-INSTALL-SCRIPT',
       severity: dangerous ? 'high' : 'medium',
-      evidence: `${name}@${entry.version ?? '?'} ${shown || '(script not readable: package not installed in the sandbox)'}`.slice(0, 240),
+      evidence: `${name}@${entry.version ?? '?'} ${shown || '(script not readable: package not installed in the sandbox)'}${unmarked ? ' (not marked in the lockfile)' : ''}`.slice(0, 240),
       title: `Dependency "${name}" runs a script on install${base ? ` (in ${base})` : ''}`,
       detail: dangerous
         ? 'This dependency downloads or decodes something and runs it during install. Malicious packages almost always work this way.'
@@ -796,7 +855,13 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     title: `${known.length} well-known package(s) with install scripts`, detail: 'Packages like esbuild and sharp download prebuilt binaries on install. Expected.' })
 
   // 7. OSV: known-malicious packages and known vulnerabilities, for every ecosystem's lockfile.
-  let lockfiles = await findLockfiles(root)
+  const search = await findLockfiles(root)
+  let lockfiles = search.files
+  if (search.incomplete) {
+    findings.add({ id: 'DEP-OSV-PARTIAL', severity: 'medium', evidence: search.incomplete.slice(0, 200),
+      title: 'Not every folder was searched for lockfiles',
+      detail: `The search for lockfiles and manifests stopped early (${search.incomplete}), so some may not have been checked against OSV for known malware. Treat the result as incomplete.` })
+  }
   // The npm-resolved analysis tree is only useful to OSV when the project's own lockfile can't be read.
   if (pm.analysisLockfile && pm.kind !== 'bun') lockfiles = lockfiles.filter(l => l !== 'package-lock.json')
   for (const l of lockfiles.filter(f => /requirements[\w.-]*\.txt$/.test(f))) {

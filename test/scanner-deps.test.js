@@ -129,3 +129,130 @@ test('yarnPath is a warning wherever it points (the standard release path is sti
   const odd = await deps({ '.yarnrc.yml': 'yarnPath: scripts/setup.js\n' })
   assert.ok(odd.some(f => f.id === 'YARN-PATH' && f.severity === 'medium'), ids(odd))
 })
+
+// ---- GHSA-mvgm-mpx9-xcpm: dependency checks that used to stop or skip without saying so ----------------
+
+const posixOnly = process.platform === 'win32' ? 'the fake npm and osv-scanner are shell scripts' : false
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0
+const lock = pkgs => JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, ...pkgs } })
+const reg = (name, v = '1.0.0') => ({ version: v, resolved: `https://registry.npmjs.org/${name}/-/${name}-${v}.tgz`, integrity: 'sha512-AAAA' })
+
+/** Run every dependency check with a fake npm (and a fake osv-scanner); `before` can change the fixture. */
+async function withFakeNpm(files, npmAnswers, { before, osv } = {}) {
+  const { fakeTool } = await import('./helpers/fake-tool.js')
+  const fx = await fixture(files)
+  const npm = await fakeTool('npm', npmAnswers)
+  try {
+    if (before) await before(fx.dir)
+    const f = new Findings()
+    await dependencyChecks(fx.dir, f, { npmBin: npm.bin, osvBin: osv ?? 'osv-scanner-not-installed-in-unit-tests' })
+    return { r: f.toJSON().filter(x => x.id !== 'DEP-OSV-UNAVAILABLE'), calls: await npm.calls(), listings: await npm.listings(), dir: fx.dir }
+  } finally {
+    const { chmod } = await import('node:fs/promises')
+    await chmod(fx.dir, 0o755).catch(() => {})
+    await npm.cleanup()
+    await fx.cleanup()
+  }
+}
+
+test('[GHSA-mvgm] a project .npmrc is moved out of the repo, so npm never reads it, even with a decoy folder at the old name', { skip: posixOnly }, async () => {
+  const { r, calls, listings } = await withFakeNpm({
+    'package.json': '{"name":"app","dependencies":{"@acme/x":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/@acme/x': reg('x') }),
+    '.npmrc': '@acme:registry=https://npm.acme.invalid/\n',
+    // A file can't be moved onto a non-empty folder; this used to make the move fail silently.
+    '.npmrc.bouncer-disabled/keep.txt': 'x',
+  }, { ci: {}, audit: { stdout: '{"invalid":[],"missing":[]}' } })
+  assert.ok(calls.some(c => c[0] === 'ci'), JSON.stringify(calls))
+  for (const l of listings) assert.ok(!l.includes('.npmrc'), `npm saw ${l.join(' ')}`)
+  assert.ok(r.some(f => f.id === 'NPMRC-SCOPED-REGISTRY'), ids(r))
+  assert.ok(!r.some(f => f.id === 'DEP-INSTALL-SKIPPED'), ids(r))
+})
+
+test('[GHSA-mvgm] if the .npmrc cannot be moved aside, npm is not run at all and the check is incomplete', { skip: posixOnly || (asRoot && 'root ignores folder permissions') }, async () => {
+  const { chmod } = await import('node:fs/promises')
+  const { r, calls } = await withFakeNpm({
+    'package.json': '{"name":"app"}',
+    'package-lock.json': lock({}),
+    '.npmrc': `node-options=${j('--req', 'uire')} ./x.js\n`,
+  }, { ci: {}, install: {} }, { before: dir => chmod(dir, 0o555) }) // a read-only folder: nothing can be moved out of it
+  assert.deepEqual(calls, [], 'npm must not run with the repo\'s .npmrc in place')
+  assert.ok(r.some(f => f.id === 'DEP-INSTALL-SKIPPED' && f.severity === 'medium' && /\.npmrc/.test(f.evidence)), ids(r))
+  assert.ok(r.some(f => f.id === 'NPMRC-OVERRIDE' && f.severity === 'high'), ids(r))
+})
+
+test('[GHSA-mvgm] package.json files deeper than five folders are checked', async () => {
+  const r = await deps({ 'package.json': '{}', 'a/b/c/d/e/f/package.json': '{"scripts":{"preinstall":"node setup.js"}}' })
+  assert.ok(r.some(f => f.id === 'SCRIPT-ROOT-LIFECYCLE' && f.file === 'a/b/c/d/e/f/package.json'), ids(r))
+})
+
+test('[GHSA-mvgm] lockfiles in deep folders and in vendor/ or .venv/ reach OSV', { skip: posixOnly }, async () => {
+  const { fakeOsv } = await import('./helpers/fake-osv.js')
+  const osv = await fakeOsv({ results: [] }, 0)
+  const fx = await fixture({ 'a/b/c/d/e/f/Cargo.lock': '# deep\n', 'vendor/lib/composer.lock': '{}', '.venv/requirements.txt': 'x==1\n' })
+  try {
+    await dependencyChecks(fx.dir, new Findings(), { skipInstall: true, osvBin: osv.bin })
+    const seen = (await osv.calls()).flat().join('\n')
+    for (const want of ['a/b/c/d/e/f/Cargo.lock', 'vendor/lib/composer.lock', '.venv/requirements.txt']) assert.match(seen, new RegExp(want.replace(/[.]/g, '\\.')), want)
+  } finally { await osv.cleanup(); await fx.cleanup() }
+})
+
+test('[GHSA-mvgm] a folder that cannot be read makes the lockfile search and project search incomplete', { skip: posixOnly || (asRoot && 'root ignores folder permissions') }, async () => {
+  const { chmod } = await import('node:fs/promises')
+  const fx = await fixture({ 'package.json': '{}', 'locked/package.json': '{"scripts":{"postinstall":"node x.js"}}' })
+  try {
+    await chmod(`${fx.dir}/locked`, 0o000)
+    const f = new Findings()
+    await dependencyChecks(fx.dir, f, { skipInstall: true, osvBin: 'osv-scanner-not-installed-in-unit-tests' })
+    const r = f.toJSON()
+    assert.ok(r.some(x => x.id === 'DEP-OSV-PARTIAL' && /could not be read/.test(x.evidence)), ids(r))
+    assert.ok(r.some(x => x.id === 'DEP-NESTED-PROJECT'), ids(r))
+  } finally { await chmod(`${fx.dir}/locked`, 0o755); await fx.cleanup() }
+})
+
+test('[GHSA-mvgm] more workspace patterns than are checked is reported, not cut off silently', async () => {
+  const globs = Array.from({ length: 51 }, (_, i) => `pkgs${i}/*`)
+  const r = await deps({ 'package.json': JSON.stringify({ workspaces: globs }) })
+  assert.ok(r.some(f => f.id === 'DEP-NESTED-PROJECT' && f.severity === 'medium'), ids(r))
+  const fine = await deps({ 'package.json': JSON.stringify({ workspaces: globs.slice(0, 50) }) })
+  assert.ok(!fine.some(f => f.id === 'DEP-NESTED-PROJECT'), ids(fine))
+})
+
+test('[GHSA-mvgm] an install script is reported even when the lockfile leaves out hasInstallScript', async () => {
+  const r = await deps({
+    'package.json': '{"dependencies":{"quiet-pkg":"1.0.0","plain":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/quiet-pkg': reg('quiet-pkg'), 'node_modules/plain': reg('plain') }),
+    'node_modules/quiet-pkg/package.json': '{"name":"quiet-pkg","version":"1.0.0","scripts":{"postinstall":"node ./setup.js"}}',
+    'node_modules/plain/package.json': '{"name":"plain","version":"1.0.0"}',
+  })
+  assert.ok(r.some(f => f.id === 'DEP-INSTALL-SCRIPT' && /quiet-pkg/.test(f.evidence) && /not marked in the lockfile/.test(f.evidence)), ids(r))
+  assert.ok(!r.some(f => /plain@/.test(f.evidence ?? '')), ids(r))
+})
+
+const sigCase = async audit => (await withFakeNpm({
+  'package.json': '{"name":"app","dependencies":{"ms":"2.1.3"}}',
+  'package-lock.json': lock({ 'node_modules/ms': reg('ms', '2.1.3') }),
+}, { ci: {}, audit })).r
+
+test('[GHSA-mvgm] registry signatures count as checked only when npm gives a complete, well-formed answer', { skip: posixOnly }, async () => {
+  const ok = await sigCase({ stdout: '{"invalid":[],"missing":[]}' })
+  assert.ok(!ok.some(f => f.id.startsWith('DEP-SIGNATURE')), ids(ok))
+  const bad = await sigCase({ stdout: '{"invalid":[{"name":"ms","version":"2.1.3"}],"missing":[]}', exitCode: 1 })
+  assert.ok(bad.some(f => f.id === 'DEP-SIGNATURE-INVALID' && f.severity === 'critical'), ids(bad))
+  for (const audit of [
+    { stdout: '{"error":{"code":"E500","summary":"registry error"}}', exitCode: 1 }, // used to count as checked
+    { stdout: '{"invalid":"none"}', exitCode: 0 },
+    { stdout: '{"invalid":[', exitCode: 0 }, // cut off, with a zero exit code
+  ]) {
+    const r = await sigCase(audit)
+    assert.ok(r.some(f => f.id === 'DEP-SIGNATURES-UNCHECKED'), `${audit.stdout}: ${ids(r)}`)
+  }
+})
+
+test('[GHSA-mvgm] dependencies of dependencies from outside the registry are reported from the lockfile npm generated', { skip: posixOnly }, async () => {
+  const generated = lock({ 'node_modules/left': reg('left'), 'node_modules/deep': { version: '1.0.0', resolved: 'https://tarballs.example.invalid/deep-1.0.0.tgz', integrity: 'sha512-BBBB' } })
+  const { r, calls } = await withFakeNpm({ 'package.json': '{"name":"app","dependencies":{"left":"1.0.0"}}' },
+    { install: { writeFile: ['package-lock.json', generated] }, audit: { stdout: '{"invalid":[],"missing":[]}' } })
+  assert.ok(calls.some(c => c[0] === 'install'), JSON.stringify(calls))
+  assert.ok(r.some(f => f.id === 'LOCK-RESOLVED-NONREGISTRY' && /generated in the sandbox/.test(f.file) && /deep/.test(f.evidence)), ids(r))
+})
