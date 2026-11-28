@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { extractReport } from '../src/report.js'
 import { runArgs } from '../src/runtimes/container.js'
-import { installCommand, manualInstallHint, installEnv, validateGeneratedLockfile, HandoffError, HOST_GIT, hostGitEnv, fetchSteps, branchName, lockfileNotRegistryOnly } from '../src/handoff.js'
+import { installCommand, manualInstallHint, installEnv, validateGeneratedLockfile, HandoffError, HOST_GIT, hostGitEnv, fetchSteps, branchName, lockfileNotRegistryOnly, bundledNpmCli } from '../src/handoff.js'
 import { which } from '../src/proc.js'
 
 const N = 'a'.repeat(32)
@@ -185,4 +185,34 @@ test('[GHSA-mvgm] host npm only installs from a lockfile where every package com
     ['not JSON', '{oops'],
     ['no packages', JSON.stringify({ lockfileVersion: 3 })],
   ]) assert.ok(typeof lockfileNotRegistryOnly(text) === 'string', what)
+})
+
+// Opus review of the 1.0.1 candidate: bundle flags npm doesn't honor, the old "dependencies" section, and
+// programs looked up on PATH from inside the cloned repo.
+test('host gate: a bundled entry is accepted only when nested with no location of its own; v2 "dependencies" is checked too', () => {
+  const r = (name, v = '1.0.0') => ({ version: v, resolved: `https://registry.npmjs.org/${name}/-/${name}-${v}.tgz`, integrity: 'sha512-AAAA' })
+  const lock = (packages, extra = {}) => JSON.stringify({ lockfileVersion: 2, packages: { '': { name: 'app' }, ...packages }, ...extra })
+  assert.equal(lockfileNotRegistryOnly(lock({ 'node_modules/a': r('a'), 'node_modules/a/node_modules/b': { version: '1.0.0', inBundle: true } })), null)
+  for (const [what, text] of [
+    ['top-level inBundle', lock({ 'node_modules/x': { version: '1.0.0', inBundle: true, resolved: 'https://tarballs.example.invalid/x.tgz' } })],
+    ['top-level inBundle without a location', lock({ 'node_modules/x': { version: '1.0.0', inBundle: true } })],
+    ['nested inBundle with a git location', lock({ 'node_modules/a': r('a'), 'node_modules/a/node_modules/x': { version: '1.0.0', inBundle: true, resolved: 'git+ssh://git@github.com/o/x.git' } })],
+    ['v2 "dependencies" off the registry', lock({ 'node_modules/a': r('a') }, { dependencies: { a: { ...r('a'), resolved: 'https://tarballs.example.invalid/a.tgz' } } })],
+  ]) assert.ok(typeof lockfileNotRegistryOnly(text) === 'string', what)
+  assert.equal(lockfileNotRegistryOnly(lock({ 'node_modules/a': r('a') }, { dependencies: { a: r('a') } })), null)
+})
+
+test('host git and npm get a PATH with no relative entries and nothing inside the cloned repo', { skip: process.platform === 'win32' && 'POSIX paths' }, () => {
+  const env = { PATH: ['', '.', '/usr/local/bin', '/work/repo/bin', '/work/repo/node_modules/.bin', '/usr/bin'].join(':'), HOME: '/h' }
+  for (const e of [installEnv(env, { cwd: '/work/repo' }), hostGitEnv(env, { cwd: '/work/repo' })]) {
+    const dirs = e.PATH.split(':')
+    assert.ok(!dirs.includes('') && !dirs.includes('.'), e.PATH)
+    assert.ok(!dirs.some(d => d.startsWith('/work/repo')), e.PATH)
+    assert.ok(dirs.includes('/usr/local/bin') && dirs.includes('/usr/bin'), e.PATH)
+  }
+})
+
+test('npm is started as node + npm-cli.js from next to the node running git-bouncer', () => {
+  assert.equal(bundledNpmCli('/opt/node/bin/node', 'linux'), '/opt/node/lib/node_modules/npm/bin/npm-cli.js')
+  assert.equal(bundledNpmCli('C:\\Program Files\\nodejs\\node.exe', 'win32'), 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js')
 })

@@ -12,10 +12,10 @@
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
-import { lstat, rm, writeFile, readdir, readFile } from 'node:fs/promises'
+import { lstat, rm, writeFile, readdir, readFile, realpath } from 'node:fs/promises'
 import { devNull } from 'node:os'
 import path from 'node:path'
-import { run, which } from './proc.js'
+import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
@@ -47,12 +47,25 @@ const NODE_EXTRA_ENV = new Set(['NODE_EXTRA_CA_CERTS', 'NVM_DIR', 'NVM_BIN', 'NV
   'FNM_DIR', 'FNM_MULTISHELL_PATH', 'COREPACK_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME'])
 const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE|SESSION|AUTH)/i
 
-function pickEnv(env, keep) {
+/**
+ * PATH for programs started inside the new folder: the folder of the node running git-bouncer first,
+ * then only the PATH entries which() trusts (no relative entries such as "" or ".", nothing inside the
+ * new folder, no node_modules). npm's `#!/usr/bin/env node`, and anything git looks up on PATH, would
+ * otherwise find a program the repo ships, such as a file named `node` in its root.
+ */
+export function safePath(env, { cwd, platform = process.platform, execPath = process.execPath } = {}) {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  return [...new Set([p.dirname(execPath), ...trustedPathDirs(env, { cwd, platform })])].join(platform === 'win32' ? ';' : ':')
+}
+
+function pickEnv(env, keep, { cwd } = {}) {
   const out = {}
   for (const [k, v] of Object.entries(env)) {
     if (typeof v !== 'string' || SECRET_NAME.test(k)) continue
     if (BASE_ENV.has(k.toUpperCase()) || /^LC_[A-Z]+$/i.test(k) || keep(k)) out[k] = v
   }
+  const pathKey = Object.keys(out).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+  out[pathKey] = safePath(env, { cwd })
   return out
 }
 
@@ -64,8 +77,8 @@ const GIT_FIXED_ENV = {
 }
 
 /** Environment for host git: an allowlist (see BASE_ENV) plus the fixed hardening. */
-export function hostGitEnv(env = process.env) {
-  return { ...pickEnv(env, k => GIT_EXTRA_ENV.has(k.toUpperCase())), ...GIT_FIXED_ENV }
+export function hostGitEnv(env = process.env, { cwd = process.cwd() } = {}) {
+  return { ...pickEnv(env, k => GIT_EXTRA_ENV.has(k.toUpperCase()), { cwd }), ...GIT_FIXED_ENV }
 }
 
 export class HandoffError extends Error {}
@@ -117,12 +130,38 @@ export function lockfileNotRegistryOnly(text) {
         if (inside(key)) continue // a workspace folder in the repo
         return `its lockfile lists a project outside the repo (${label(key)})`
       }
-      if (p.inBundle || p.bundled) continue // ships inside its parent's tarball, which is hash-checked
+      if (p.inBundle || p.bundled) {
+        // A bundled package ships inside its parent's tarball, which is hash-checked. npm ignores the flag on
+        // a top-level entry (it installs it like any other), and downloads a nested one from its own
+        // "resolved" when the parent turns out not to contain it. So only a nested entry with no location of
+        // its own (or a registry one) is accepted.
+        const nested = key.split('/').filter(seg => seg === 'node_modules').length >= 2
+        if (nested && (p.resolved === undefined || fromRegistry(p))) continue
+        return `its lockfile marks a package as bundled in a way npm would download from elsewhere (${label(key)})`
+      }
       if (p.link) {
         if (inside(p.resolved)) continue
         return `its lockfile links a package to a folder outside the repo (${label(key)})`
       }
       if (!fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(key)})`
+    }
+    // lockfileVersion 2 also carries the old "dependencies" section, which an older npm reads instead.
+    // The repo can choose which npm runs (a Volta pin, for one), so that section must be clean too.
+    if (lock.dependencies && typeof lock.dependencies === 'object') {
+      const stack = [[lock.dependencies, false]]
+      let n = 0
+      while (stack.length) {
+        const [deps, nested] = stack.pop()
+        for (const [name, p] of Object.entries(deps)) {
+          if (++n > 500_000) return 'its lockfile is too large to check'
+          if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(name)})`
+          const bundled = p.bundled && nested && p.resolved === undefined
+          if (!bundled && !fromRegistry(p) && !(typeof p.version === 'string' && /^file:/.test(p.version) && inside(p.version.slice(5)))) {
+            return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(name)})`
+          }
+          if (p.dependencies && typeof p.dependencies === 'object') stack.push([p.dependencies, true])
+        }
+      }
     }
     return null
   }
@@ -198,22 +237,35 @@ export function manualInstallHint(kind, { berry = false } = {}) {
  * your own npm settings (npm_config_*, which npm would also read from your ~/.npmrc). Anything named like a
  * token or password is removed even then.
  */
-export function installEnv(env = process.env) {
-  return pickEnv(env, k => NODE_EXTRA_ENV.has(k.toUpperCase()) || (/^npm_config_/i.test(k) && !/^npm_config__/i.test(k)))
+export function installEnv(env = process.env, { cwd = process.cwd() } = {}) {
+  return pickEnv(env, k => NODE_EXTRA_ENV.has(k.toUpperCase()) || (/^npm_config_/i.test(k) && !/^npm_config__/i.test(k)), { cwd })
 }
 
 /**
- * How to start npm without a shell. On Windows, npm is a .cmd shim that would need cmd.exe (and cmd's
- * quoting rules); instead run the npm that ships next to the node running us: node + npm-cli.js.
+ * Where npm's own entry point would be, next to the node running git-bouncer: Windows installs put it at
+ * <node dir>\\node_modules\\npm, everything else at <node dir>/../lib/node_modules/npm.
+ */
+export function bundledNpmCli(execPath = process.execPath, platform = process.platform) {
+  if (platform === 'win32') return path.win32.join(path.win32.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  return path.posix.join(path.posix.dirname(execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+}
+
+/**
+ * How to start npm: always as `node npm-cli.js`, with the node running git-bouncer. Never a shell (the
+ * Windows npm is a .cmd shim that would need cmd.exe), never a version-manager shim (Volta, asdf and mise
+ * pick the version from files in the repo), and never `#!/usr/bin/env node`, which looks node up on PATH
+ * from inside the repo. The npm on PATH is used when it is a plain npm-cli.js, else the one installed
+ * with this node. Neither found: the user gets the command to run themselves.
  * @returns {Promise<{cmd: string, args: string[]}|null>}
  */
 async function npmCommand() {
-  if (process.platform === 'win32') {
-    const cli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
-    return (await lstat(cli).catch(() => null)) ? { cmd: process.execPath, args: [cli] } : null
-  }
-  const bin = await which('npm')
-  return bin ? { cmd: bin, args: [] } : null
+  const candidates = []
+  const bin = process.platform === 'win32' ? null : await which('npm')
+  const real = bin ? await realpath(bin).catch(() => null) : null
+  if (real && path.basename(real) === 'npm-cli.js') candidates.push(real)
+  candidates.push(bundledNpmCli())
+  for (const cli of candidates) if ((await lstat(cli).catch(() => null))?.isFile()) return { cmd: process.execPath, args: [cli] }
+  return null
 }
 
 /**
@@ -235,7 +287,7 @@ export async function handoff({ target, report, findings, dir, install, runtime,
   // Resolve the programs we'll run BEFORE the clone exists, from absolute PATH entries only.
   const gitBin = await which('git')
   if (!gitBin) throw new HandoffError('git is not installed')
-  const git = (args, timeoutMs = 15 * 60_000) => run(gitBin, [...HOST_GIT, ...args], { cwd, env: hostGitEnv(), timeoutMs })
+  const git = (args, timeoutMs = 15 * 60_000) => run(gitBin, [...HOST_GIT, ...args], { cwd, env: hostGitEnv(process.env, { cwd: dest }), timeoutMs })
 
   const commit = report.target.commit
   const tree = report.target.tree
@@ -268,12 +320,16 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     if (fetched.code !== 0) throw new HandoffError(`could not fetch the scanned commit: ${fetched.stderr.trim().split('\n').pop()}`)
     if ((await git(['-C', dest, 'cat-file', '-e', `${commit}^{commit}`])).code !== 0) throw new HandoffError('the server did not send the scanned commit')
 
-    // Check it out on a branch named like the one that was scanned. A commit asked for by its ID gets a
-    // detached HEAD: putting it on a branch named after the default branch would say it is that branch.
-    const branch = isSha ? null : branchName(ref ?? report.target.defaultBranch)
+    // The default branch is checked out on a local branch of the same name that tracks it, as `git clone`
+    // would. Anything asked for with --ref (a commit ID, a tag or a branch: git-bouncer can't tell a tag
+    // from a branch without asking the server) gets a detached HEAD, so no tag turns into a local branch.
+    const branch = target.ref ? null : branchName(report.target.defaultBranch)
     let co = branch ? await git(['-C', dest, 'checkout', '--quiet', '-b', branch, commit, '--']) : null
     const onBranch = co?.code === 0
-    if (!onBranch) co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
+    if (onBranch) {
+      await git(['-C', dest, 'config', `branch.${branch}.remote`, 'origin'])
+      await git(['-C', dest, 'config', `branch.${branch}.merge`, `refs/heads/${branch}`])
+    } else co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
     if (co.code !== 0) throw new HandoffError(`checkout failed: ${co.stderr.trim().split('\n').pop()}`)
     const [nowCommit, nowTree] = (await git(['-C', dest, 'rev-parse', 'HEAD', 'HEAD^{tree}'])).stdout.trim().split('\n')
     if (nowCommit !== commit || nowTree !== tree) throw new HandoffError('the checked-out files do not match what was scanned')
@@ -286,7 +342,9 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     }
     const links = (await git(['-C', dest, 'ls-files', '-s'])).stdout.split('\n').filter(l => l.startsWith('120000 ')).length
     out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and the files on disk match the commit (written with filters, hooks, LFS and symlinks off)`)
-    out.note(`This is a one-commit copy of exactly what was scanned${onBranch ? `, on branch ${branch}` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow\` or \`git pull\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
+    out.note(onBranch
+      ? `This is a one-commit copy of exactly what was scanned, on branch ${branch} (tracking origin/${branch}). Its history and anything newer were not downloaded: \`git pull\` or \`git fetch --unshallow\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`
+      : `This is a one-commit copy of exactly what was scanned${target.ref ? ` (${target.ref}, as a detached HEAD)` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow origin\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
     if (links) out.note(`${links} symlink(s) were written as plain text files holding their targets. After reviewing them, restore real links with: cd ${dir} && git config core.symlinks true && git checkout -- .`)
     created = false // from here on, the folder is the user's
     onCreated(null)
@@ -338,7 +396,7 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     out.step(`Installing dependencies: npm ${args.join(' ')}`)
     // npm runs with the same allowlisted environment, and any git it starts gets the same hardening.
     const [cmd, cmdArgs, extraEnv] = [npm.cmd, [...npm.args, ...args], GIT_FIXED_ENV]
-    const r = await run(cmd, cmdArgs, { cwd: dest, env: { ...installEnv(), ...extraEnv }, inherit: true, timeoutMs: 60 * 60_000 })
+    const r = await run(cmd, cmdArgs, { cwd: dest, env: { ...installEnv(process.env, { cwd: dest }), ...extraEnv }, inherit: true, timeoutMs: 60 * 60_000 })
     if (r.code !== 0) {
       out.note(`npm exited with code ${r.code}; the code is cloned, dependencies may be incomplete.`)
       return { dest, installed: false, ignoreScripts, manual: null }

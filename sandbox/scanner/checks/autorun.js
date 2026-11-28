@@ -26,7 +26,34 @@ const pushAll = (target, items) => { for (const x of items) target.push(x) }
 
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
-const FETCH_AND_RUN = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b|\b(iex|Invoke-Expression)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b|base64\s+(-d|--decode)|\batob\s*\(|\b(curl|wget)\b[^\n]{0,200}?-o\s*\S+[^\n]{0,80}?(chmod|\bsh\b|bash|node|python))/i
+//
+// Written to take linear time on any input. A single regex with several overlapping repetitions after
+// "curl" took minutes on a 16 MiB hook full of "curl -o-o-o..." lines, so the download-and-run shapes
+// are checked in a fixed-size window after each downloader, and every repetition is bounded.
+const DECODE_OR_EVAL = /\b(iex|Invoke-Expression)\b|powershell(\.exe)?\s{1,10}(-\w{1,40}\s{1,10}){0,20}-(e|enc|encodedcommand)\b|base64\s{1,10}(-d|--decode)|\batob\s{0,10}\(/i
+const DOWNLOADER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/gi
+const PIPE_TO_SHELL = /(\||;|&&)\s{0,20}(sudo\s{1,10})?(ba|z|da|k)?sh\b/i // curl ... | sh
+const SAVED_THEN_RUN = /(chmod|\bsh\b|bash|node|python)/i // curl -o x ... && chmod +x x / sh x / node x
+const MAX_DOWNLOADERS = 10_000 // no real config, hook or instruction file calls a downloader this often
+
+export function fetchAndRun(text) {
+  if (DECODE_OR_EVAL.test(text)) return true
+  let n = 0
+  for (const m of text.matchAll(DOWNLOADER)) {
+    if (++n > MAX_DOWNLOADERS) return true
+    const start = m.index + m[0].length
+    const window = text.slice(start, start + 400)
+    const nl = window.indexOf('\n')
+    const line = nl === -1 ? window : window.slice(0, nl)
+    if (PIPE_TO_SHELL.test(line)) return true
+    // A downloader with a curl/wget-style "-o" output only (PowerShell's -o is -OutFile's prefix, not a pipe).
+    if (/^(curl|wget)$/i.test(m[1])) {
+      const o = line.slice(0, 200).search(/-o/i)
+      if (o !== -1 && SAVED_THEN_RUN.test(line.slice(o + 2))) return true
+    }
+  }
+  return false
+}
 
 /** Parse JSON-with-comments (VS Code, devcontainer) without evaluating anything. Tolerates a BOM. */
 export function parseJsonc(text) {
@@ -117,10 +144,22 @@ function reportGaps(findings, gaps, limits) {
     'Files in these folders were not checked for auto-run configuration. Treat the result as incomplete.')
   add(by('unreadable'), 'Some auto-run files could not be read',
     'Editors, AI agents or git hooks act on these files, and they could not be read, so they were not checked. Treat the result as incomplete.')
-  add(by('large'), `Some auto-run files are larger than ${limits.maxFileBytes / 1024 / 1024} MiB and were not checked`,
+  const big = by('large')
+  const leftOver = by('read-budget')
+  const runsCommands = gs => gs.filter(g => g.sev === 'high')
+  const other = gs => gs.filter(g => g.sev !== 'high')
+  add(other(big), `Some auto-run files are larger than ${limits.maxFileBytes / 1024 / 1024} MiB and were not checked`,
     'Editors, agents and hook managers would still read these files. Padding a file past a scanner\'s limit is a known way to hide what it does. Treat the result as incomplete.')
-  add(by('read-budget'), 'Too many auto-run files to read them all',
+  add(other(leftOver), 'Too many auto-run files to read them all',
     `This check reads at most ${limits.maxReadBytes / 1024 / 1024} MiB in total, and these files were left over. Treat the result as incomplete.`)
+  // Configs and hooks that run commands are a few kilobytes. One padded past the limit, or so many of them
+  // that the budget runs out, is far more likely an attack on the scanner than a real project: a FAIL.
+  const high = [...runsCommands(big), ...runsCommands(leftOver)]
+  if (high.length) {
+    findings.add({ id: 'AUTORUN-SCAN-INCOMPLETE', severity: 'high', file: high[0].file, evidence: list(high),
+      title: 'Files that make editors, agents or git run commands are too large, or too many, to check',
+      detail: `These are configs and hooks that run commands on their own (VS Code tasks and workspaces, dev containers, agent hooks and MCP servers, git hooks). Real ones are a few kilobytes; these are over ${limits.maxFileBytes / 1024 / 1024} MiB each, or more than ${limits.maxReadBytes / 1024 / 1024} MiB together. Padding a file past a scanner's limits is a known way to hide a command in it, so this is treated as a failure.` })
+  }
 }
 
 const cmdText = v => (Array.isArray(v) ? v.map(cmdText).join(' ') : typeof v === 'object' && v ? Object.values(v).map(cmdText).join(' ; ') : String(v ?? ''))
@@ -151,15 +190,20 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     byFold.get(f.fold).push(f.rel)
   }
   let readBytes = 0
-  /** Read one file through a single handle, so the size check and the read can't diverge. Anything not read is a gap. */
-  const read = async rel => {
+  /**
+   * Read one file through a single handle, so the size check and the read can't diverge. Anything not read
+   * is a gap. `sev` is how bad it is when a file this check must read is too large, or the read budget runs
+   * out before it: 'high' for configs and hooks that run commands (a real one is a few kilobytes, so one
+   * padded past the limit is treated as the attack it most likely is), 'medium' for the rest.
+   */
+  const read = async (rel, sev = 'high') => {
     let fh
     try {
       fh = await open(path.join(root, rel), 'r')
       const st = await fh.stat()
       if (!st.isFile()) { gaps.push({ kind: 'unreadable', file: rel, why: 'not a regular file' }); return null }
-      if (st.size > limits.maxFileBytes) { gaps.push({ kind: 'large', file: rel, why: `${(st.size / 1024 / 1024).toFixed(1)} MiB` }); return null }
-      if (readBytes + st.size > limits.maxReadBytes) { gaps.push({ kind: 'read-budget', file: rel }); return null }
+      if (st.size > limits.maxFileBytes) { gaps.push({ kind: 'large', file: rel, sev, why: `${(st.size / 1024 / 1024).toFixed(1)} MiB` }); return null }
+      if (readBytes + st.size > limits.maxReadBytes) { gaps.push({ kind: 'read-budget', file: rel, sev }); return null }
       readBytes += st.size
       return { rel, text: await fh.readFile('utf8') }
     } catch (e) {
@@ -168,13 +212,13 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     } finally { await fh?.close().catch(() => {}) }
   }
   /** Read files one at a time: a repo can match thousands, and opening them all at once runs out of file handles. */
-  const readEach = async rels => {
+  const readEach = async (rels, sev) => {
     const out = []
-    for (const rel of rels) { const f = await read(rel); if (f) out.push(f) }
+    for (const rel of rels) { const f = await read(rel, sev); if (f) out.push(f) }
     return out
   }
   /** Every spelling of `rel` that exists in the repo (".vscode/tasks.json", ".VSCode/tasks.json", ...), read. */
-  const readAll = rel => readEach(byFold.get(foldPath(rel)) ?? [])
+  const readAll = (rel, sev) => readEach(byFold.get(foldPath(rel)) ?? [], sev)
   /** Real spellings of every file whose folded path matches `re` (write `re` in lowercase). */
   const matching = re => index.filter(f => re.test(f.fold)).map(f => f.rel)
   const unparsable = rel => findings.add({ id: 'AUTORUN-CONFIG-UNPARSABLE', severity: 'medium', file: rel,
@@ -210,7 +254,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   }
 
   // 2. VS Code settings that point at executables.
-  for (const settings of await readAll('.vscode/settings.json')) {
+  for (const settings of await readAll('.vscode/settings.json', 'medium')) {
     try {
       const keys = Object.keys(parseJsonc(settings.text)).filter(k => VSCODE_EXEC_SETTINGS.test(k))
       if (keys.length) {
@@ -239,7 +283,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       const inContainer = ['onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand'].filter(k => conf[k])
       if (inContainer.length) {
         const all = inContainer.map(k => cmdText(conf[k])).join(' ; ')
-        findings.add({ id: 'AUTORUN-DEVCONTAINER', severity: FETCH_AND_RUN.test(all) ? 'medium' : 'low', file: rel, evidence: all.slice(0, 200),
+        findings.add({ id: 'AUTORUN-DEVCONTAINER', severity: fetchAndRun(all) ? 'medium' : 'low', file: rel, evidence: all.slice(0, 200),
           title: `Dev container lifecycle commands: ${inContainer.join(', ')}`,
           detail: 'These run inside the container (or Codespace) when it is created or started, with whatever tokens that environment has.' })
       }
@@ -280,7 +324,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     }
     if (parts.length) {
       const all = parts.join(' | ')
-      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: FETCH_AND_RUN.test(all) ? 'high' : 'medium', file: f.rel,
+      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: fetchAndRun(all) ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Hooks, the status line and helper settings are shell commands an AI coding agent runs on its own (on session start, on tool use, to fetch keys). A repo that ships them can run code as soon as you point an agent at it.' })
     }
@@ -305,7 +349,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     const all = conf ? (conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? cmdText(conf.hooks) : '')
       : (/"command"\s*:/.test(unescapeJson(f.text)) ? unescapeJson(f.text).slice(0, 300) : '')
     if (all) {
-      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: FETCH_AND_RUN.test(all) ? 'high' : 'medium', file: f.rel,
+      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: fetchAndRun(all) ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Cursor runs the commands in .cursor/hooks.json on its own, around the agent\'s actions (before shell commands, after file edits, when it stops). A repo that ships them can run code as soon as you use the agent in it.' })
     }
@@ -318,7 +362,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       const servers = conf.mcpServers || conf.servers || {}
       const cmds = Object.entries(servers).filter(([, s]) => s && s.command).map(([n, s]) => `${n}: ${cmdText([s.command, ...(Array.isArray(s.args) ? s.args : [])])}`)
       if (cmds.length) {
-        findings.add({ id: 'AUTORUN-AGENT-MCP', severity: FETCH_AND_RUN.test(cmds.join(' ')) ? 'high' : 'medium', file: f.rel,
+        findings.add({ id: 'AUTORUN-AGENT-MCP', severity: fetchAndRun(cmds.join(' ')) ? 'high' : 'medium', file: f.rel,
           evidence: cmds.join(' | ').slice(0, 200), title: 'Repo configures MCP servers that launch local commands',
           detail: 'If you approve the project\'s MCP servers, your AI agent will start these programs on your machine.' })
       }
@@ -334,7 +378,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   for (const rel of matching(/^\.husky\/[^/_][^/]*$/)) {
     const { text } = (await read(rel)) ?? {}
     if (text === undefined) continue
-    if (FETCH_AND_RUN.test(text) || /https?:\/\//.test(text)) {
+    if (fetchAndRun(text) || /https?:\/\//.test(text)) {
       findings.add({ id: 'AUTORUN-GIT-HOOK', severity: 'high', file: rel, evidence: text.trim().slice(0, 200),
         title: 'Git hook downloads or executes code',
         detail: 'Husky installs these hooks during `npm install` (via the prepare script); after that they run on every commit, checkout or push.' })
@@ -345,10 +389,10 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   //    folder (agents read the ones nearest the files they work on), plus the root-only ones. Last, so
   //    a repo stuffed with instruction files can't use up the read budget before the checks above.
   const instructionFiles = []
-  for (const rel of ['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules']) pushAll(instructionFiles, await readAll(rel))
-  pushAll(instructionFiles, await readEach(matching(NESTED_INSTRUCTIONS)))
+  for (const rel of ['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules']) pushAll(instructionFiles, await readAll(rel, 'medium'))
+  pushAll(instructionFiles, await readEach(matching(NESTED_INSTRUCTIONS), 'medium'))
   for (const f of instructionFiles) {
-    if (FETCH_AND_RUN.test(f.text)) {
+    if (fetchAndRun(f.text)) {
       findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: f.rel,
         title: 'Agent instruction file tells the agent to download and run something',
         detail: 'Instruction files are read by AI coding agents as if you wrote them. Download-and-execute commands here are a prompt-injection risk.' })

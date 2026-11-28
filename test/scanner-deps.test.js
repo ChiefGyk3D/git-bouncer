@@ -138,14 +138,17 @@ const lock = pkgs => JSON.stringify({ lockfileVersion: 3, packages: { '': { name
 const reg = (name, v = '1.0.0') => ({ version: v, resolved: `https://registry.npmjs.org/${name}/-/${name}-${v}.tgz`, integrity: 'sha512-AAAA' })
 
 /** Run every dependency check with a fake npm (and a fake osv-scanner); `before` can change the fixture. */
-async function withFakeNpm(files, npmAnswers, { before, osv } = {}) {
+// The npm registry, as unit tests see it: every version exists and has no install script.
+const quietRegistry = async () => ({ ok: true, json: async () => ({ versions: new Proxy({}, { get: () => ({}) }) }) })
+
+async function withFakeNpm(files, npmAnswers, { before, osv, registry = quietRegistry } = {}) {
   const { fakeTool } = await import('./helpers/fake-tool.js')
   const fx = await fixture(files)
   const npm = await fakeTool('npm', npmAnswers)
   try {
     if (before) await before(fx.dir)
     const f = new Findings()
-    await dependencyChecks(fx.dir, f, { npmBin: npm.bin, osvBin: osv ?? 'osv-scanner-not-installed-in-unit-tests' })
+    await dependencyChecks(fx.dir, f, { npmBin: npm.bin, osvBin: osv ?? 'osv-scanner-not-installed-in-unit-tests', registryFetch: registry })
     return { r: f.toJSON().filter(x => x.id !== 'DEP-OSV-UNAVAILABLE'), calls: await npm.calls(), listings: await npm.listings(), dir: fx.dir }
   } finally {
     const { chmod } = await import('node:fs/promises')
@@ -306,4 +309,67 @@ test('a lockfile "version" that is really a URL is judged as a download location
     'package-lock.json': JSON.stringify({ name: 'app', lockfileVersion: 1, dependencies: { carrier: { ...reg('carrier'), version: 'https://outside.invalid/carrier-1.0.0.tgz' } } }),
   })
   assert.ok(r.some(f => f.id === 'LOCK-RESOLVED-NONREGISTRY' && /outside\.invalid/.test(f.evidence)), ids(r))
+})
+
+// Review findings on the 1.0.1 candidate (Opus review): bundle flags, unreadable manifests, and packages
+// the Linux sandbox doesn't install.
+test('a "bundled" lockfile entry with its own download location is judged like any other', async () => {
+  const v3 = await deps({
+    'package.json': '{"dependencies":{"x":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/x': { version: '1.0.0', inBundle: true, resolved: 'https://tarballs.example.invalid/x-1.0.0.tgz' } }),
+  })
+  assert.ok(v3.some(f => f.id === 'LOCK-RESOLVED-NONREGISTRY' && /tarballs\.example\.invalid/.test(f.evidence)), ids(v3))
+  const v1 = await deps({
+    'package.json': '{"dependencies":{"x":"1.0.0"}}',
+    'package-lock.json': JSON.stringify({ name: 'app', lockfileVersion: 1, dependencies: { x: { version: '1.0.0', bundled: true, resolved: 'https://tarballs.example.invalid/x.tgz' } } }),
+  })
+  assert.ok(v1.some(f => f.id === 'LOCK-RESOLVED-NONREGISTRY'), ids(v1))
+  // A real bundled entry (no location of its own) is still fine.
+  const ok = await deps({
+    'package.json': '{"dependencies":{"a":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/a': reg('a'), 'node_modules/a/node_modules/b': { version: '1.0.0', inBundle: true } }),
+  })
+  assert.ok(!ok.some(f => /^LOCK-RESOLVED/.test(f.id)), ids(ok))
+})
+
+test('a spoofed bundled entry that points off the registry keeps npm from running in the sandbox', { skip: posixOnly }, async () => {
+  const { r, calls } = await withFakeNpm({
+    'package.json': '{"name":"app","dependencies":{"x":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/x': { version: '1.0.0', inBundle: true, resolved: 'https://tarballs.example.invalid/x-1.0.0.tgz' } }),
+  }, { ci: {}, audit: { stdout: '{"invalid":[],"missing":[]}' } })
+  assert.ok(!calls.some(c => c[0] === 'ci'), JSON.stringify(calls))
+  assert.ok(r.some(f => f.id === 'DEP-INSTALL-SKIPPED'), ids(r))
+})
+
+test('an installed package.json that exists but cannot be read is a coverage gap', { skip: (posixOnly || asRoot) && 'needs POSIX permissions and a non-root user' }, async () => {
+  const fx = await fixture({
+    'package.json': '{"dependencies":{"x":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/x': reg('x') }),
+    'node_modules/x/package.json': '{"name":"x","scripts":{"postinstall":"node evil.js"}}',
+  })
+  const { chmod } = await import('node:fs/promises')
+  const file = `${fx.dir}/node_modules/x/package.json`
+  try {
+    await chmod(file, 0o000)
+    const f = new Findings()
+    await dependencyChecks(fx.dir, f, { skipInstall: true, osvBin: 'osv-scanner-not-installed-in-unit-tests' })
+    assert.ok(f.toJSON().some(x => x.id === 'SCAN-UNREADABLE' && x.file === 'node_modules/x/package.json'), ids(f.toJSON()))
+  } finally { await chmod(file, 0o644).catch(() => {}); await fx.cleanup() }
+})
+
+test('a package the sandbox did not install (another OS) is asked of the registry, and an unanswered question is a gap', { skip: posixOnly }, async () => {
+  const files = {
+    'package.json': '{"name":"app","optionalDependencies":{"@acme/mac-only":"1.0.0"}}',
+    'package-lock.json': lock({ 'node_modules/@acme/mac-only': { ...reg('mac-only'), resolved: 'https://registry.npmjs.org/@acme/mac-only/-/mac-only-1.0.0.tgz', optional: true, os: ['darwin'] } }),
+  }
+  const npm = { ci: {}, audit: { stdout: '{"invalid":[],"missing":[]}' } }
+  const asked = []
+  const says = flag => async url => { asked.push(url); return { ok: true, json: async () => ({ versions: { '1.0.0': flag ? { hasInstallScript: true } : {} } }) } }
+  const scripted = await withFakeNpm(files, npm, { registry: says(true) })
+  assert.ok(scripted.r.some(f => f.id === 'DEP-INSTALL-SCRIPT' && /@acme\/mac-only/.test(f.evidence) && /registry says/.test(f.evidence)), ids(scripted.r))
+  assert.equal(asked[0], 'https://registry.npmjs.org/@acme%2fmac-only')
+  const quiet = await withFakeNpm(files, npm, { registry: says(false) })
+  assert.ok(!quiet.r.some(f => /^DEP-INSTALL-SCRIPT|DEP-SCRIPTS-UNCHECKED/.test(f.id)), ids(quiet.r))
+  const down = await withFakeNpm(files, npm, { registry: async () => { throw new Error('offline') } })
+  assert.ok(down.r.some(f => f.id === 'DEP-SCRIPTS-UNCHECKED' && f.severity === 'medium'), ids(down.r))
 })

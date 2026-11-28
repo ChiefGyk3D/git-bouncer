@@ -91,6 +91,40 @@ async function readText(file, max = MAX_CONFIG_BYTES, report) {
 }
 async function readJson(file, max, report) { const t = await readText(file, max, report); if (t === null) return null; try { return JSON.parse(t.replace(/^\uFEFF/, '')) } catch { return undefined } }
 
+const MAX_REGISTRY_LOOKUPS = 500
+
+/**
+ * Ask the npm registry whether these exact versions have install scripts (its "hasInstallScript", from
+ * the abbreviated metadata npm itself uses). Returns the keys that do, and labels of those it couldn't
+ * ask about (a failed request, a missing version, or more than MAX_REGISTRY_LOOKUPS packages).
+ * @param {{key: string, name: string, version: string}[]} pkgs
+ */
+export async function registryInstallScripts(pkgs, fetchImpl = globalThis.fetch) {
+  const withScripts = []
+  const unchecked = []
+  const byName = new Map()
+  for (const p of pkgs) {
+    if (typeof p.name !== 'string' || !/^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(p.name) || typeof p.version !== 'string') { unchecked.push(`${p.name}@${p.version}`); continue }
+    if (!byName.has(p.name)) byName.set(p.name, [])
+    byName.get(p.name).push(p)
+  }
+  let asked = 0
+  for (const [name, list] of byName) {
+    if (++asked > MAX_REGISTRY_LOOKUPS || typeof fetchImpl !== 'function') { for (const p of list) unchecked.push(`${name}@${p.version}`); continue }
+    let versions = null
+    try {
+      const res = await fetchImpl(`${REGISTRY}${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, redirect: 'error', signal: AbortSignal.timeout(30_000) })
+      if (res.ok) versions = (await res.json())?.versions ?? null
+    } catch { versions = null }
+    for (const p of list) {
+      const v = versions && typeof versions === 'object' ? versions[p.version] : null
+      if (!v || typeof v !== 'object') unchecked.push(`${name}@${p.version}`)
+      else if (v.hasInstallScript === true) withScripts.push(p.key)
+    }
+  }
+  return { withScripts, unchecked }
+}
+
 /**
  * Every package folder under the given node_modules folders, found on disk: nested node_modules, @scope
  * folders and packages bundled inside other packages included. Found by listing folders, never from
@@ -188,7 +222,10 @@ const specVersion = p => (p && typeof p.version === 'string' && /[:/]/.test(p.ve
 
 /** Count where one npm lockfile entry downloads from, and how it is pinned. */
 function tallyNpmEntry(t, name, p) {
-  if (p.link || p.bundled || p.inBundle) return
+  if (p.link) return
+  // A bundled package ships inside its parent's tarball and has no location of its own. One that does
+  // have one is downloaded from it when the parent doesn't contain it, so it is judged like the rest.
+  if ((p.bundled || p.inBundle) && typeof p.resolved !== 'string' && !specVersion(p)) return
   // npm takes tarball and git locations from "version" too (v1 lockfiles write them there), even when
   // "resolved" points at the registry, so both are judged. A real version number never has ':' or '/'.
   const wheres = [typeof p.resolved === 'string' ? p.resolved : null, specVersion(p)].filter(Boolean)
@@ -353,7 +390,7 @@ function cvssBucket(score) {
   return n >= 9 ? 'critical' : n >= 7 ? 'high' : n >= 4 ? 'medium' : 'low'
 }
 
-const MAX_OSV_LOCKFILES = 25
+const MAX_OSV_LOCKFILES = 100
 
 // --no-resolve: never resolve transitive dependencies of manifest-only files (pom.xml, requirements.txt, ...).
 // Resolution downloads metadata from wherever the manifest says (a pom.xml <repositories> URL, a parent
@@ -487,7 +524,7 @@ function workspaceMatcher(pkgs) {
 }
 
 const MAX_NESTED_PACKAGES = 100
-const MAX_NESTED_DIRS = 20000
+const MAX_NESTED_DIRS = 100_000
 
 /**
  * Every folder (however deep, outside node_modules and .git) with a package.json or an npm lockfile,
@@ -580,7 +617,7 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where) {
  * All dependency checks. Mutates nothing outside `root`.
  * @returns {Promise<{kind: string, lockfile: string|null, generatedLockfile: boolean, installed: boolean, osv: object}>}
  */
-export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', npmBin = 'npm', skipInstall = false, dryRun = false } = {}) {
+export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', npmBin = 'npm', skipInstall = false, dryRun = false, registryFetch = globalThis.fetch } = {}) {
   const ioc = iocIndex()
   const pm = { kind: 'none', lockfile: null, generatedLockfile: false, analysisLockfile: false, installed: false, osv: null }
 
@@ -900,11 +937,15 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       detail: 'The scanner reads the package.json of every package under node_modules to find what npm would run. Some could not be listed. Treat the result as incomplete.' })
   }
   const onDisk = new Set()
+  const unreadableManifests = []
   for (const rel of disk.dirs) {
     onDisk.add(rel)
     const label = `${rel}/package.json`
     const dpkg = await readJson(path.join(root, label), MAX_CONFIG_BYTES, { findings, label }) // too large: reported as a gap
-    if (dpkg === null) continue // no package.json: not a package
+    if (dpkg === null) { // no package.json (not a package), or one that couldn't be read
+      if (await stat(path.join(root, label)).then(() => true, () => false)) unreadableManifests.push(label)
+      continue
+    }
     const entry = lockByKey.get(rel) ?? null
     const name = entry?.name || rel.split('node_modules/').pop()
     if (!dpkg || typeof dpkg !== 'object') {
@@ -918,6 +959,29 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     if (!cmd && gyp === null) continue // really has no install script
     const note = !entry ? (lockByKey.size ? 'not in the lockfile' : null) : entry.hasInstallScript === true ? null : 'not marked in the lockfile'
     scriptFinding({ base: '', name, version: dpkg.version ?? entry?.version, cmd, gyp, entry, note })
+  }
+  if (unreadableManifests.length) {
+    findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', file: unreadableManifests[0], evidence: unreadableManifests.slice(0, 5).join(', ').slice(0, 240),
+      title: `${unreadableManifests.length} installed package.json file(s) could not be read`,
+      detail: 'npm reads these to decide which install scripts to run; the scanner couldn\'t, so they were not checked. Treat the result as incomplete.' })
+  }
+  // Packages npm left out of the sandbox's install (other operating systems or CPUs: @esbuild/darwin-arm64
+  // and the like) have no package.json here. Your machine would install them, so their install scripts
+  // are asked of the npm registry (which records hasInstallScript for every version it publishes) rather
+  // than taken from the lockfile's own flag. Anything the registry can't answer is a coverage gap.
+  const askRegistry = pm.installed
+    ? lockEntries.filter(([k, e]) => k && e && typeof e === 'object' && !e.link && !onDisk.has(k) && k.split('/').includes('node_modules') &&
+      e.hasInstallScript !== true && typeof e.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(e.resolved))
+    : []
+  const registryScripts = await registryInstallScripts(askRegistry.map(([k, e]) => ({ key: k, name: e.name || k.split('node_modules/').pop(), version: e.version })), registryFetch)
+  if (registryScripts.unchecked.length) {
+    findings.add({ id: 'DEP-SCRIPTS-UNCHECKED', severity: 'medium', evidence: registryScripts.unchecked.slice(0, 6).join(', ').slice(0, 240),
+      title: `Install scripts of ${registryScripts.unchecked.length} package(s) the sandbox didn't install could not be checked`,
+      detail: 'npm skipped these here (usually because they are for another operating system or CPU), but your machine may install them. The npm registry could not be asked whether they have install scripts. Treat the result as incomplete.' })
+  }
+  for (const key of registryScripts.withScripts) {
+    const e = lockByKey.get(key)
+    scriptFinding({ base: '', name: e.name || key.split('node_modules/').pop(), version: e.version, cmd: '', gyp: null, entry: e, note: 'not marked in the lockfile; the npm registry says it has an install script' })
   }
   for (const [base, key, entry] of [...lockEntries.map(([k, e]) => ['', k, e]), ...nestedEntries]) {
     if (!key || !entry || typeof entry !== 'object' || entry.link) continue
