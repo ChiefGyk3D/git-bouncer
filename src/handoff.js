@@ -329,6 +329,8 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     if (onBranch) {
       await git(['-C', dest, 'config', `branch.${branch}.remote`, 'origin'])
       await git(['-C', dest, 'config', `branch.${branch}.merge`, `refs/heads/${branch}`])
+      // Where the remote's branch pointed when it was scanned, so `git status` compares against that.
+      await git(['-C', dest, 'update-ref', `refs/remotes/origin/${branch}`, commit])
     } else co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
     if (co.code !== 0) throw new HandoffError(`checkout failed: ${co.stderr.trim().split('\n').pop()}`)
     const [nowCommit, nowTree] = (await git(['-C', dest, 'rev-parse', 'HEAD', 'HEAD^{tree}'])).stdout.trim().split('\n')
