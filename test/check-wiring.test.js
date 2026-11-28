@@ -81,3 +81,34 @@ test('`bouncer shell-init bash` prints a snippet that never calls git for --boun
   assert.equal(r.code, EXIT.PASS)
   assert.match(r.out, /git-bouncer clone/)
 })
+
+// ---- GHSA-mvgm-mpx9-xcpm: a Snyk test you asked for never disappears silently ---------------------------
+
+const cleanRuntime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce), session: { name: 'x' } }) }
+const cleanId = async () => ({ findings: [], facts: {}, complete: true })
+const fakeSnyk = ({ installed = true, ready = true, test } = {}) => ({
+  installed: async () => installed, ready: async () => ready,
+  test: test ?? (async () => { throw new Error('this test must not run Snyk') }),
+})
+
+test('[GHSA-mvgm] --snyk without the Snyk CLI makes the result incomplete instead of passing', async () => {
+  for (const snyk of [fakeSnyk({ installed: false }), fakeSnyk({ ready: false })]) {
+    const r = await run(['scan', 'owner/repo', '--snyk', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk })
+    const out = JSON.parse(r.out.trim())
+    assert.equal(out.verdict, 'incomplete')
+    assert.ok(out.findings.some(f => f.id === 'SNYK-UNAVAILABLE' && f.severity === 'medium'), JSON.stringify(out.findings))
+    assert.equal(r.code, EXIT.ERROR)
+  }
+})
+
+test('[GHSA-mvgm] a Snyk run that could not finish makes the result incomplete', async () => {
+  const { snykUnavailable } = await import('../src/snyk.js')
+  const snyk = fakeSnyk({ test: async () => ({ ran: false, findings: [snykUnavailable('snyk test timed out')] }) })
+  const r = await run(['scan', 'owner/repo', '--snyk', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'incomplete')
+})
+
+test('[GHSA-mvgm] without --snyk, a missing Snyk CLI changes nothing (it is optional)', async () => {
+  const r = await run(['scan', 'owner/repo', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk: fakeSnyk({ installed: false }) })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'pass')
+})

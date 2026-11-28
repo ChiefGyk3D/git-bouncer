@@ -165,9 +165,35 @@ test('end to end: `bouncer clone` brings over exactly the scanned commit', { ski
     assert.match(readme, /Hello World/)
     const head = (await run('git', ['-C', path.join(dir, 'hello'), 'rev-parse', 'HEAD'])).stdout.trim()
     assert.equal(head, scanned, 'the clone must be exactly the commit the sandbox scanned')
+    // GHSA-mvgm-mpx9-xcpm: only that one commit was fetched (no `git clone` of the whole history first),
+    // and it is checked out on a branch named like the default branch.
+    assert.equal((await run('git', ['-C', path.join(dir, 'hello'), 'rev-parse', '--is-shallow-repository'])).stdout.trim(), 'true')
+    assert.equal((await run('git', ['-C', path.join(dir, 'hello'), 'rev-list', '--count', '--all'])).stdout.trim(), '1')
+    assert.equal((await run('git', ['-C', path.join(dir, 'hello'), 'rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim(), 'master')
     // A second clone into the same folder is refused rather than writing into it.
     const again = await main(['clone', 'https://github.com/octocat/Hello-World', 'hello', '--no-snyk', '--runtime', engine], { stdout: { write() {} }, stderr: { write() {} }, prompter: yes })
     assert.equal(again, 2)
+  } finally {
+    process.chdir(cwd)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('end to end: `bouncer clone --ref <sha>` fetches just that commit and checks it out detached', { skip }, async () => {
+  const sha = '7fd1a60b01f91b314f59955a4e4d4e80d8edf11d' // octocat/Hello-World, unchanged for years
+  const dir = await mkdtemp(path.join(tmpdir(), 'bouncer-clone-sha-'))
+  const cwd = process.cwd()
+  try {
+    process.chdir(dir)
+    const yes = { interactive: true, confirm: async () => true }
+    const code = await main(['clone', 'https://github.com/octocat/Hello-World', 'hello', '--ref', sha, '--no-snyk', '--runtime', engine], { stdout: { write() {} }, stderr: { write() {} }, prompter: yes })
+    assert.equal(code, 0)
+    const git = args => run('git', ['-C', path.join(dir, 'hello'), ...args]).then(r => r.stdout.trim())
+    assert.equal(await git(['rev-parse', 'HEAD']), sha)
+    assert.equal(await git(['rev-parse', '--is-shallow-repository']), 'true')
+    assert.equal(await git(['rev-list', '--count', '--all']), '1')
+    assert.equal(await git(['rev-parse', '--abbrev-ref', 'HEAD']), 'HEAD', 'a commit asked for by its ID is a detached HEAD')
+    assert.equal(await git(['status', '--porcelain']), '')
   } finally {
     process.chdir(cwd)
     await rm(dir, { recursive: true, force: true })
