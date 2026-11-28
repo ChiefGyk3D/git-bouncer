@@ -138,6 +138,26 @@ test('a project .npmrc that redirects the registry is flagged, and npm still use
   assert.equal(report.packageManager.installed, true, 'npm ci should have succeeded against the official registry')
 })
 
+test('.NET: real NuGet packages are downloaded and inspected in the sandbox; verified build steps are only noted', { skip }, async () => {
+  const report = await scanFixture({
+    'App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup>' +
+      '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" /><PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All" /></ItemGroup></Project>',
+  })
+  assert.equal(report.packageManager.kind, 'dotnet')
+  const known = report.findings.find(f => f.id === 'DEP-NUGET-KNOWN-HOOKS')
+  assert.ok(known && /Microsoft\.SourceLink\.GitHub/.test(known.evidence), JSON.stringify(report.findings.map(f => [f.id, f.evidence])))
+  const serious = report.findings.filter(f => ['critical', 'high', 'medium'].includes(f.severity))
+  assert.deepEqual(serious.map(f => `${f.id} ${f.evidence}`), [])
+})
+
+test('.NET: a reference to a deleted, known-malicious NuGet package is turned away through OSV', { skip }, async () => {
+  // AdamsLair.Duality.Core 3.2.2 is MAL-2024-3995 in the OpenSSF malicious-packages data, and nuget.org
+  // no longer serves it. The reference alone must be enough.
+  const report = await scanFixture({ 'A.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="AdamsLair.Duality.Core" Version="3.2.2" /></ItemGroup></Project>' })
+  assert.ok(report.findings.some(f => f.id === 'DEP-MALWARE' && f.severity === 'critical'), JSON.stringify(report.findings.map(f => [f.id, f.evidence])))
+  assert.ok(report.findings.some(f => f.id === 'DEP-NUGET-MISSING'))
+})
+
 const sandboxNames = async () => new Set((await run(engine, ['ps', '-a', '--filter', `label=${LABEL}`, '--format', '{{.Names}}'])).stdout.split('\n').filter(n => /^git-bouncer-[0-9a-f]{12}$/.test(n)))
 
 test('end to end: `bouncer scan` lets a clean public repo in, and leaves no sandbox behind', { skip }, async () => {

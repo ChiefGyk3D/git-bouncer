@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { extractReport } from '../src/report.js'
 import { runArgs } from '../src/runtimes/container.js'
-import { installCommand, manualInstallHint, installEnv, validateGeneratedLockfile, HandoffError, HOST_GIT, hostGitEnv, fetchSteps, branchName, lockfileNotRegistryOnly, bundledNpmCli } from '../src/handoff.js'
+import { installCommand, manualInstallHint, installEnv, validateGeneratedLockfile, HandoffError, HOST_GIT, hostGitEnv, fetchSteps, branchName, lockfileNotRegistryOnly, bundledNpmCli, dotnetHandoffNote } from '../src/handoff.js'
 import { which } from '../src/proc.js'
 
 const N = 'a'.repeat(32)
@@ -11,7 +11,7 @@ const frame = (obj, nonce = N) => `noise\n-----BEGIN BOUNCER REPORT ${nonce}----
 const good = (over = {}) => ({
   schema: 1, status: 'ok', target: { url: 'https://github.com/a/b.git', commit: SHA, tree: SHA, defaultBranch: 'main' },
   packageManager: { kind: 'npm', lockfile: 'package-lock.json', generatedLockfile: false, installed: true },
-  timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings: [], ...over,
+  timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings: [], ...over,
 })
 
 test('a well-formed report is complete', () => {
@@ -226,4 +226,11 @@ test('host gate: a nested bundled entry whose "version" is a URL is refused (aud
 test('a lockfile generated in the sandbox must use plain registry URLs too (no dot segments or %2e)', () => {
   const entry = { version: '1.0.0', resolved: 'https://registry.npmjs.org/esbuild/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz', integrity: 'sha512-AAAA' }
   assert.throws(() => validateGeneratedLockfile(JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/esbuild': entry } })), HandoffError)
+test('.NET projects are never restored automatically, and the handoff says why', () => {
+  assert.equal(dotnetHandoffNote({ kind: 'npm' }), null)
+  assert.equal(dotnetHandoffNote(null), null)
+  assert.match(dotnetHandoffNote({ kind: 'dotnet' }), /restore.*build.*Visual Studio, Rider.*C# Dev Kit.*does not restore or build/s)
+  assert.ok(dotnetHandoffNote({ kind: 'npm', dotnet: true }), 'a repo with both npm and .NET projects gets the note too')
+  const { report } = extractReport(frame(good({ packageManager: { kind: 'dotnet', dotnet: true, installed: false } })), N)
+  assert.deepEqual(report.packageManager, { kind: 'dotnet', lockfile: null, generatedLockfile: false, installed: false, dotnet: true })
 })

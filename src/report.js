@@ -11,7 +11,7 @@ const MAX_REPORT_BYTES = 8 * 1024 * 1024
 const MAX_FINDINGS = 500
 const ID = /^[A-Z0-9]+(?:-[A-Z0-9]+)*$/
 const SHA = /^[0-9a-f]{40}$/
-const REQUIRED_PHASES_CLONE = ['clone', 'git', 'content', 'autorun', 'dependencies']
+const REQUIRED_PHASES_CLONE = ['clone', 'git', 'content', 'autorun', 'dotnet', 'dependencies']
 
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null)
 
@@ -70,10 +70,11 @@ export function extractReport(text, nonce) {
   }
   const pmIn = data.packageManager && typeof data.packageManager === 'object' ? data.packageManager : null
   const packageManager = pmIn ? {
-    kind: ['npm', 'yarn', 'pnpm', 'bun', 'none'].includes(pmIn.kind) ? pmIn.kind : 'none',
+    kind: ['npm', 'yarn', 'pnpm', 'bun', 'dotnet', 'none'].includes(pmIn.kind) ? pmIn.kind : 'none',
     lockfile: ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb'].includes(pmIn.lockfile) ? pmIn.lockfile : null,
     generatedLockfile: pmIn.generatedLockfile === true,
     installed: pmIn.installed === true,
+    dotnet: pmIn.dotnet === true,
   } : null
 
   const status = data.status === 'ok' ? 'ok' : 'error'

@@ -227,6 +227,18 @@ const SCRIPT_FINDINGS = new Set(['SCRIPT-ROOT-LIFECYCLE', 'SCRIPT-ROOT-DANGEROUS
 // Files that make a package manager run repo code or talk to other servers, whatever flags you pass.
 const STEERING_FILES = ['.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.pnpmfile.mjs', 'bunfig.toml', '.yarn']
 
+/**
+ * .NET (1.1.0): what to tell someone who just cloned a .NET project. MSBuild runs the project's own build
+ * hooks and every NuGet package's, on restore, on build, and when an IDE opens the project, so
+ * git-bouncer never restores or builds .NET projects itself.
+ * @returns {string|null}
+ */
+export function dotnetHandoffNote(pm) {
+  if (!pm || (pm.kind !== 'dotnet' && pm.dotnet !== true)) return null
+  return 'This is a .NET project. `dotnet restore`, `dotnet build`, and opening it in Visual Studio, Rider or VS Code\'s C# Dev Kit all run MSBuild, ' +
+    'which runs the build steps in the project and in its NuGet packages (the scan listed any it found). git-bouncer does not restore or build .NET projects for you: read those first.'
+}
+
 /** The install command for npm, the one package manager the sandbox actually runs. Constant arguments only. */
 export function installCommand(kind, { ignoreScripts }) {
   if (kind !== 'npm') return null
@@ -367,6 +379,9 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     // Dependencies: only npm, only when the sandbox installed the same tree, and only when nothing in the
     // repo could steer the package manager. Everything else gets clear instructions instead.
     const pm = report.packageManager
+    const dotnet = dotnetHandoffNote(pm)
+    if (dotnet) out.note(dotnet)
+    if (pm && pm.kind === 'dotnet') return { dest, installed: false, ignoreScripts: null, manual: null }
     if (!install || !pm || pm.kind === 'none') return { dest, installed: false, ignoreScripts: null, manual: null }
     const present = new Set((await readdir(dest)).map(n => n.toLowerCase()))
     const steering = STEERING_FILES.filter(f => present.has(f))
