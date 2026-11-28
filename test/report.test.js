@@ -216,3 +216,9 @@ test('npm is started as node + npm-cli.js from next to the node running git-boun
   assert.equal(bundledNpmCli('/opt/node/bin/node', 'linux'), '/opt/node/lib/node_modules/npm/bin/npm-cli.js')
   assert.equal(bundledNpmCli('C:\\Program Files\\nodejs\\node.exe', 'win32'), 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js')
 })
+
+test('host gate: a nested bundled entry whose "version" is a URL is refused (audit L6)', () => {
+  const r = (name, v = '1.0.0') => ({ version: v, resolved: `https://registry.npmjs.org/${name}/-/${name}-${v}.tgz`, integrity: 'sha512-AAAA' })
+  const text = JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, 'node_modules/a': r('a'), 'node_modules/a/node_modules/b': { inBundle: true, version: 'https://tarballs.example.invalid/b.tgz' } } })
+  assert.ok(typeof lockfileNotRegistryOnly(text) === 'string')
+})

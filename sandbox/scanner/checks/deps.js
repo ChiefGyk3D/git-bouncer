@@ -91,6 +91,19 @@ async function readText(file, max = MAX_CONFIG_BYTES, report) {
 }
 async function readJson(file, max, report) { const t = await readText(file, max, report); if (t === null) return null; try { return JSON.parse(t.replace(/^\uFEFF/, '')) } catch { return undefined } }
 
+/** The registry name and version npm downloads for a lockfile entry: from its tarball URL when it has one. */
+export function registryCoordinates(key, e) {
+  const m = typeof e.resolved === 'string' && e.resolved.match(/^https:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/((?:@[^/]+(?:\/|%2[fF]))?[^/]+)\/-\/([^/]+)\.tgz$/)
+  if (m) {
+    const name = decodeURIComponent(m[1])
+    const base = name.split('/').pop()
+    if (m[2].startsWith(`${base}-`)) return { name, version: m[2].slice(base.length + 1) }
+    return { name, version: null }
+  }
+  if (typeof e.resolved === 'string') return { name: String(e.name || key.split('node_modules/').pop()), version: null } // not the registry: can't ask
+  return { name: String(e.name || key.split('node_modules/').pop()), version: typeof e.version === 'string' ? e.version : null }
+}
+
 const MAX_REGISTRY_LOOKUPS = 500
 
 /**
@@ -196,10 +209,43 @@ export function typosquatOf(name, popular = POPULAR_NPM) {
 }
 
 /** Parse an ini-style .npmrc into [key, value] pairs (keys lowercased, quotes removed like npm does). */
+/**
+ * One ini key or value the way npm's ini parser reads it: a quoted one is JSON (single quotes are removed
+ * first); otherwise an unescaped ';' or '#' starts a comment and a backslash escapes ';', '#' or '\\'.
+ */
+function iniValue(raw) {
+  const val = String(raw ?? '').trim()
+  if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+    const inner = val.startsWith("'") ? val.slice(1, -1) : val
+    try { const v = JSON.parse(inner); return typeof v === 'string' ? v : String(v) } catch { return inner }
+  }
+  let out = ''
+  let esc = false
+  for (const c of val) {
+    if (esc) { out += ';#\\'.includes(c) ? c : `\\${c}`; esc = false } else if (c === ';' || c === '#') break
+    else if (c === '\\') esc = true
+    else out += c
+  }
+  return (esc ? `${out}\\` : out).trim()
+}
+
+/**
+ * Parse an .npmrc into [key, value] pairs exactly as npm splits it: lines end at any run of CR or LF, a
+ * line whose first non-blank character is ';' or '#' is a comment, a key is everything before the first
+ * '=', and keys and values go through iniValue(). Keys inside [sections] are listed too (npm ignores
+ * them, so this only over-reports). Keys are lowercased. ${VAR?} references in keys are dropped, the way
+ * npm drops an unset optional variable; any other ${...} stays in, so callers can see it.
+ * Differential-tested against npm's own ini parser (test/scanner-deps.test.js).
+ */
 export function parseNpmrc(text) {
-  const unquote = s => s.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')
-  return text.replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith(';') && l.includes('='))
-    .map(l => { const i = l.indexOf('='); return [unquote(l.slice(0, i)).toLowerCase(), unquote(l.slice(i + 1))] })
+  const out = []
+  for (const line of text.replace(/^\uFEFF/, '').split(/[\r\n]+/)) {
+    if (!line || /^\s*[;#]/.test(line) || /^\s*$/.test(line) || /^\[[^\]]*\]\s*$/.test(line)) continue
+    const eq = line.indexOf('=')
+    const key = iniValue(eq === -1 ? line : line.slice(0, eq)).replace(/\$\{[^${}?]+\?\}/g, '').replace(/\[\]$/, '').toLowerCase()
+    out.push([key, eq === -1 ? 'true' : iniValue(line.slice(eq + 1))])
+  }
+  return out
 }
 
 function classifyResolved(resolved) {
@@ -293,8 +339,8 @@ export async function lockfileChecks(root, findings, rel = '') {
       names.add(name)
       const block = m[2]
       // Yarn classic: resolved "https://...#sha1". Yarn Berry: resolution: "name@npm:1.2.3" or "name@https://...".
-      const classic = (block.match(/^\s+resolved\s+"?([^"\n]+)"?/m) || [])[1]
-      const berry = (block.match(/^\s+resolution:\s+"?([^"\n]+)"?/m) || [])[1]
+      const classic = (block.match(/^[ \t]+resolved[ \t]+"?([^"\n]+)"?/m) || [])[1]
+      const berry = (block.match(/^[ \t]+resolution:[ \t]+"?([^"\n]+)"?/m) || [])[1]
       let url = classic ? classic.replace(/#.*$/, '') : null
       if (!url && berry) {
         const at = berry.indexOf('@', 1)
@@ -304,7 +350,7 @@ export async function lockfileChecks(root, findings, rel = '') {
       const kind = classifyResolved(url)
       if (kind) note(t, kind, `${name} → ${url.slice(0, 120)}`)
       if (kind === 'git') continue
-      if (url && /:\/\//.test(url) && !/^\s+(integrity|checksum)\s|^\s+checksum:/m.test(block)) t.noIntegrity++
+      if (url && /:\/\//.test(url) && !/^[ \t]+(integrity|checksum)[ \t]|^[ \t]+checksum:/m.test(block)) t.noIntegrity++
     }
     tally(label(yarnName), t)
   }
@@ -313,7 +359,7 @@ export async function lockfileChecks(root, findings, rel = '') {
     const pnpm = await readText(path.join(dir, pnpmName), MAX_LOCKFILE_BYTES, { findings, label: label(pnpmName) })
     if (!pnpm) continue
     const t = newTally()
-    for (const m of pnpm.matchAll(/^\s{2,4}'?\/?(@?[^@\s':]+)@([^:\n']*)'?:\n((?:\s{4,}[^\n]*\n?)*)/gm)) {
+    for (const m of pnpm.matchAll(/^[ \t]{2,4}'?\/?(@?[^@\s':]+)@([^:\n']*)'?:\n((?:[ \t]{4,}[^\n]*\n?)*)/gm)) {
       names.add(m[1])
       // pnpm v9 keys URL-installed packages by URL ("pkg@https://..."); older versions use tarball: lines.
       const tarball = (m[3].match(/tarball:\s*'?([^'\s},]+)/) || [])[1] || (/^(https?|git)/.test(m[2]) ? m[2] : null)
@@ -561,6 +607,9 @@ async function findNpmProjects(root) {
 
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
 
+/** A package.json spec npm fetches from a URL or git rather than the registry. */
+const isUrlSpec = spec => /^(https?:|git|github:|gitlab:|bitbucket:|file:\/)/.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)
+
 /**
  * A package.json dependency spec that npm fetches from GitHub (shorthand, github:, or a github.com URL).
  * The host is parsed, not searched for: "https://evil.example/github.com.tgz" is not GitHub.
@@ -603,7 +652,7 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where) {
       // "alias": "npm:real-name@1.2.3" installs real-name under another name; check the real one.
       const alias = spec.match(/^npm:((?:@[^/@]+\/)?[^@]+)/)
       deps.add(alias ? alias[1] : name)
-      if (/^(https?:|git|github:|gitlab:|bitbucket:|file:\/)/.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)) {
+      if (isUrlSpec(spec)) {
         urlSpecs.push(spec)
         findings.add({ id: 'DEP-SPEC-URL', severity: spec.startsWith('http:') ? 'high' : 'low', file, evidence: `${name}: ${spec.slice(0, 160)}`,
           title: `"${name}" is installed from a URL or git, not the registry`, detail: 'URL and git dependencies skip registry signatures and malware takedowns.' })
@@ -645,34 +694,52 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       if (lower !== '.yarnrc.yml') await moveAside(rc)
       continue
     }
+    // Yarn configs are matched on any mention of the dangerous keys, after decoding the escapes YAML and
+    // yarn's own format allow ("yarn\\u0050ath", quoted keys, flow mappings): an exact line shape is easy
+    // to write around, and these keys have no harmless use worth a false negative.
+    const yarnText = text.replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_, x, u, w) => {
+      const cp = Number.parseInt(x ?? u ?? w, 16)
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    const lineOf = re => { const m = re.exec(yarnText); return m ? yarnText.slice(m.index, m.index + 160).split(/[\r\n]/)[0].trim() : null }
     if (lower === '.yarnrc') {
       // Yarn classic: `yarn-path "./x.js"` makes every yarn command run that file.
-      const yp = text.match(/^\s*yarn-path\s+["']?([^"'\n]+)/m)
-      if (yp) findings.add({ id: 'YARN-PATH', severity: 'high', file: rc, evidence: yp[1].trim().slice(0, 120),
+      const yp = lineOf(/yarn-path/i)
+      if (yp) findings.add({ id: 'YARN-PATH', severity: 'high', file: rc, evidence: yp.slice(0, 120),
         title: 'Running yarn here executes a JavaScript file from the repo',
         detail: '`yarn-path` in .yarnrc makes every yarn command (even `yarn --version`) run this file instead of Yarn.' })
     }
     if (lower === '.yarnrc.yml') {
-      const yp = text.match(/^\s*yarnPath:\s*["']?([^"'\n]+)/m)
+      const yp = lineOf(/yarnPath/i)
       if (yp) {
         // Medium even for the standard .yarn/releases/yarn-x.y.z.cjs path: the file at that path is whatever
         // the repo committed, and nothing checks it against a real Yarn release.
-        findings.add({ id: 'YARN-PATH', severity: 'medium', file: rc, evidence: yp[1].trim().slice(0, 120),
+        findings.add({ id: 'YARN-PATH', severity: 'medium', file: rc, evidence: yp.slice(0, 120),
           title: 'Running yarn here executes a JavaScript file from the repo',
           detail: '`yarnPath` makes every yarn command (even `yarn --version`) run this file from the repo instead of the Yarn you installed. Yarn Berry projects commonly ship one at .yarn/releases/yarn-x.y.z.cjs, but the path proves nothing: the file is repo-controlled code, it was not compared with a real Yarn release, and it runs with your permissions the moment you type `yarn`.' })
       }
-      const reg = text.match(/^\s*npmRegistryServer:\s*["']?([^"'\s]+)/m)
-      if (reg && !isRegistryUrl(reg[1])) findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: `npmRegistryServer: ${reg[1].slice(0, 100)}`,
-        title: 'Yarn is pointed at a different package registry', detail: 'Every package would be downloaded from this server instead of the npm registry.' })
+      const plugins = lineOf(/(^|[\s{,"'])plugins["']?\s*:/i)
+      if (plugins) findings.add({ id: 'YARN-PATH', severity: 'medium', file: rc, evidence: plugins.slice(0, 120),
+        title: 'Yarn loads plugins (JavaScript) from the repo',
+        detail: 'Yarn Berry runs the plugins listed in .yarnrc.yml on every yarn command. They are repo-controlled code.' })
+      // Every npmRegistryServer value must be the npm registry. One whose value can't be read counts too.
+      const servers = [...yarnText.matchAll(/npmRegistryServer["']?\s*:\s*["']?([^"'\s,}]*)/gi)].map(m => m[1])
+      const bad = servers.filter(u => !isRegistryUrl(u))
+      if (bad.length || (/npmRegistryServer/i.test(yarnText) && !servers.length)) {
+        findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: `npmRegistryServer: ${(bad[0] ?? lineOf(/npmRegistryServer/i) ?? '').slice(0, 100)}`,
+          title: 'Yarn is pointed at a different package registry', detail: 'Packages would be downloaded from this server instead of the npm registry.' })
+      }
       continue
     }
     const risky = []
     const scoped = []
     for (const [key, value] of parseNpmrc(text)) {
-      const bare = key.replace(/^@[^:]+:/, '')
+      // npm accepts "_" for "-" in setting names in some places; compare both spellings.
+      const bare = key.replace(/^@[^:]+:/, '').replace(/(?!^)_/g, '-')
+      if (/\$\{/.test(key)) { risky.push(`${key} (a setting whose name comes from your environment variables)`); continue }
       // npm expands ${VAR} from YOUR environment. Aimed at a server other than the npm registry, that
       // sends your token (GITHUB_TOKEN, NPM_TOKEN, ...) to whoever runs that server.
-      const envRef = value.match(/\$\{([A-Za-z0-9_]+)\}/)
+      const envRef = value.match(/\$\{([^${}?]+)\??\}/)
       const host = (key.match(/^\/\/([^/:]+)/) || [])[1]
       if (envRef && !(host && REGISTRY_HOSTS.has(host))) {
         findings.add({ id: 'NPMRC-ENV-EXFIL', severity: 'high', file: rc, evidence: `${key}=... ${envRef[1]}`,
@@ -715,7 +782,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       detail: '.pnpmfile.cjs hooks run whenever pnpm installs, even with --ignore-scripts. Read it before running pnpm here.' })
   }
   for (const bunfig of spellings('bunfig.toml')) {
-    if (!/^\s*preload\s*=/m.test((await readText(path.join(root, bunfig), MAX_CONFIG_BYTES, { findings, label: bunfig })) ?? '')) continue
+    if (!/^[ \t]*preload[ \t]*=/m.test((await readText(path.join(root, bunfig), MAX_CONFIG_BYTES, { findings, label: bunfig })) ?? '')) continue
     findings.add({ id: 'BUNFIG-PRELOAD', severity: 'medium', file: bunfig, title: 'bunfig.toml preloads scripts',
       detail: '`preload` makes bun run these files before your code (and before tests).' })
   }
@@ -733,6 +800,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   const directDeps = new Map() // name -> the package.json that asked for it
   const rootUrlSpecs = []
   const rootLocalDirs = new Set()
+  const installedUrlSpecs = [] // URL and git specs in package.json files the root install covers (workspaces, file: deps, overrides)
   for (const [pkgName, p] of rootPkgs) {
     pm.kind = 'npm'
     const { deps, urlSpecs, localDirs } = await manifestFindings(root, '', pkgName, p, findings, '')
@@ -752,8 +820,10 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       const p = await readJson(path.join(root, rel, name), MAX_CONFIG_BYTES, { findings, label: `${rel}/${name}` })
       if (!p || typeof p !== 'object') continue
       const workspace = isWorkspace(rel) || wsListed.includes(rel)
-      const { deps } = await manifestFindings(root, rel, name, p, findings, workspace ? 'workspace' : 'in')
+      const { deps, urlSpecs } = await manifestFindings(root, rel, name, p, findings, workspace ? 'workspace' : 'in')
       for (const d of deps) if (!directDeps.has(d)) directDeps.set(d, `${rel}/${name}`)
+      // Workspaces and file: dependencies are installed with the root, so their URL dependencies are fetched too.
+      if (workspace || rootLocalDirs.has(rel)) for (const spec of urlSpecs) installedUrlSpecs.push(spec)
       nested.push({ rel, workspace, hasDeps: DEP_FIELDS.some(f => p[f] && typeof p[f] === 'object' && Object.keys(p[f]).length > 0) })
     }
   }
@@ -815,8 +885,24 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   // Decided from the root's own manifest and lockfiles (not from the findings list, which caps how many
   // of each finding it keeps, and which also holds nested projects' findings).
+  // "overrides" replace a package anywhere in the tree, so a URL or git spec there is fetched as well.
+  for (const [, p] of rootPkgs) {
+    const stack = [p.overrides]
+    for (let n = 0; stack.length && n < 100_000; n++) {
+      const o = stack.pop()
+      if (!o || typeof o !== 'object') continue
+      for (const [name, v] of Object.entries(o)) {
+        if (v && typeof v === 'object') { stack.push(v); continue }
+        if (typeof v === 'string' && isUrlSpec(v)) {
+          installedUrlSpecs.push(v)
+          findings.add({ id: 'DEP-SPEC-URL', severity: v.startsWith('http:') ? 'high' : 'low', file: 'package.json', evidence: `overrides ${name}: ${v.slice(0, 150)}`,
+            title: `"overrides" installs "${name.slice(0, 60)}" from a URL or git, not the registry`, detail: 'URL and git dependencies skip registry signatures and malware takedowns.' })
+        }
+      }
+    }
+  }
   const offRegistry = npmEntries.some(([, e]) => e && !e.link && (offRegistryUrl(e.resolved) || (specVersion(e) !== null && offRegistryUrl(specVersion(e))))) || rootLock.offRegistry ||
-    rootUrlSpecs.some(spec => !fromGitHub(spec))
+    rootUrlSpecs.some(spec => !fromGitHub(spec)) || installedUrlSpecs.some(spec => !fromGitHub(spec))
   if (configLeft.length && pkg && !skipInstall) {
     findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', file: configLeft[0], evidence: configLeft.slice(0, 4).join(', '),
       title: 'Dependencies were not installed in the sandbox: the project\'s npm config could not be moved aside',
@@ -910,11 +996,15 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   //     when you install that project.
   const known = []
   const lockByKey = new Map(lockEntries.filter(([k, e]) => k && e && typeof e === 'object').map(([k, e]) => [k, e]))
-  const scriptFinding = ({ base, name, version, cmd, gyp, entry, note }) => {
-    const shown = cmd || (gyp !== null && gyp !== undefined ? 'node-gyp rebuild (implicit, from binding.gyp)' : '')
+  const scriptFinding = ({ base, name, version, cmd, gyp, entry, note, installedName }) => {
+    const gypText = gyp !== null && gyp !== undefined ? 'node-gyp rebuild (implicit, from binding.gyp)' : ''
+    const shown = [cmd, gypText].filter(Boolean).join(' ; ')
     const dangerous = DOWNLOAD_EXEC.test(cmd) || (typeof gyp === 'string' && /<!@?\(/.test(gyp))
-    const fromRegistry = typeof entry?.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(entry.resolved)
-    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && entry?.hasInstallScript === true && !dangerous && !note) { known.push(`${name}@${version}`); return }
+    // The well-known list only applies to that exact package from the registry: its own tarball URL, and
+    // (when installed) a package.json that names it. A lock key called "esbuild" is not enough.
+    const fromRegistry = typeof entry?.resolved === 'string' && entry.resolved.startsWith(`https://registry.npmjs.org/${name}/-/`)
+    const sameName = installedName === undefined || installedName === name
+    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && sameName && entry?.hasInstallScript === true && !dangerous && !note) { known.push(`${name}@${version}`); return }
     findings.add({
       id: dangerous ? 'DEP-INSTALL-SCRIPT-DANGEROUS' : 'DEP-INSTALL-SCRIPT',
       severity: dangerous ? 'high' : 'medium',
@@ -925,12 +1015,17 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
         : 'Install scripts run with your user\'s full permissions. This one isn\'t on the list of well-known native packages from the npm registry; read it before installing with scripts enabled.',
     })
   }
+  const implicitGyp = dpkg => {
+    const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : {}
+    return typeof s.install !== 'string' && typeof s.preinstall !== 'string'
+  }
   const scriptsOf = dpkg => {
     const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : null
     return s ? DEP_LIFECYCLE.filter(k => typeof s[k] === 'string').map(k => `${k}: ${s[k]}`).join(' ; ') : ''
   }
 
-  const disk = await installedPackages(root, ['node_modules', ...nested.filter(n => n.workspace).map(n => `${n.rel}/node_modules`)])
+  const disk = await installedPackages(root, ['node_modules', ...nested.filter(n => n.workspace).map(n => `${n.rel}/node_modules`),
+    ...[...rootLocalDirs].filter(d => d && d !== '.' && !d.startsWith('../')).map(d => `${d}/node_modules`)])
   if (disk.incomplete) {
     findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', evidence: disk.incomplete.slice(0, 200),
       title: 'Not every installed package could be checked for install scripts',
@@ -947,7 +1042,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       continue
     }
     const entry = lockByKey.get(rel) ?? null
-    const name = entry?.name || rel.split('node_modules/').pop()
+    const name = String(entry?.name || rel.split('node_modules/').pop())
     if (!dpkg || typeof dpkg !== 'object') {
       findings.add({ id: 'DEP-INSTALL-SCRIPT', severity: 'medium', file: label, evidence: name.slice(0, 120),
         title: `Dependency "${name.slice(0, 80)}" has a package.json that is not valid JSON`,
@@ -955,10 +1050,12 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       continue
     }
     const cmd = scriptsOf(dpkg)
-    const gyp = cmd ? null : await readText(path.join(root, rel, 'binding.gyp'), MAX_CONFIG_BYTES, { findings, label: `${rel}/binding.gyp` })
+    // npm runs `node-gyp rebuild` for a binding.gyp whenever there is no install or preinstall script, even
+    // next to a postinstall one.
+    const gyp = implicitGyp(dpkg) ? await readText(path.join(root, rel, 'binding.gyp'), MAX_CONFIG_BYTES, { findings, label: `${rel}/binding.gyp` }) : null
     if (!cmd && gyp === null) continue // really has no install script
     const note = !entry ? (lockByKey.size ? 'not in the lockfile' : null) : entry.hasInstallScript === true ? null : 'not marked in the lockfile'
-    scriptFinding({ base: '', name, version: dpkg.version ?? entry?.version, cmd, gyp, entry, note })
+    scriptFinding({ base: '', name, version: dpkg.version ?? entry?.version, cmd, gyp, entry, note, installedName: dpkg.name })
   }
   if (unreadableManifests.length) {
     findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', file: unreadableManifests[0], evidence: unreadableManifests.slice(0, 5).join(', ').slice(0, 240),
@@ -969,11 +1066,12 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   // and the like) have no package.json here. Your machine would install them, so their install scripts
   // are asked of the npm registry (which records hasInstallScript for every version it publishes) rather
   // than taken from the lockfile's own flag. Anything the registry can't answer is a coverage gap.
+  // Every entry npm would install that isn't on disk is asked about, by the name and version in its tarball
+  // URL when it has one (that is what npm downloads, whatever the entry's own "name" and "version" say).
   const askRegistry = pm.installed
-    ? lockEntries.filter(([k, e]) => k && e && typeof e === 'object' && !e.link && !onDisk.has(k) && k.split('/').includes('node_modules') &&
-      e.hasInstallScript !== true && typeof e.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(e.resolved))
+    ? lockEntries.filter(([k, e]) => k && e && typeof e === 'object' && !e.link && !onDisk.has(k) && k.split('/').includes('node_modules') && e.hasInstallScript !== true)
     : []
-  const registryScripts = await registryInstallScripts(askRegistry.map(([k, e]) => ({ key: k, name: e.name || k.split('node_modules/').pop(), version: e.version })), registryFetch)
+  const registryScripts = await registryInstallScripts(askRegistry.map(([k, e]) => ({ key: k, ...registryCoordinates(k, e) })), registryFetch)
   if (registryScripts.unchecked.length) {
     findings.add({ id: 'DEP-SCRIPTS-UNCHECKED', severity: 'medium', evidence: registryScripts.unchecked.slice(0, 6).join(', ').slice(0, 240),
       title: `Install scripts of ${registryScripts.unchecked.length} package(s) the sandbox didn't install could not be checked`,
@@ -986,11 +1084,11 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   for (const [base, key, entry] of [...lockEntries.map(([k, e]) => ['', k, e]), ...nestedEntries]) {
     if (!key || !entry || typeof entry !== 'object' || entry.link) continue
     if (!base && onDisk.has(key)) continue // read from disk above
-    const name = entry.name || key.split('node_modules/').pop()
+    const name = String(entry.name || key.split('node_modules/').pop())
     // Nested projects aren't installed here, but their node_modules may be committed.
     const dpkg = base && /^[\w@./-]+$/.test(key) && !key.includes('..') && key.split('/').includes('node_modules') ? await readJson(path.join(root, base, key, 'package.json')) : null
     const cmd = scriptsOf(dpkg)
-    const gyp = !cmd && dpkg ? await readText(path.join(root, base, key, 'binding.gyp')) : null
+    const gyp = dpkg && implicitGyp(dpkg) ? await readText(path.join(root, base, key, 'binding.gyp')) : null
     if (entry.hasInstallScript !== true && !cmd && gyp === null) continue
     scriptFinding({ base, name, version: entry.version, cmd, gyp, entry, note: entry.hasInstallScript === true ? null : 'not marked in the lockfile' })
   }
@@ -1009,7 +1107,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   if (pm.analysisLockfile && pm.kind !== 'bun') lockfiles = lockfiles.filter(l => l !== 'package-lock.json')
   for (const l of lockfiles.filter(f => /requirements[\w.-]*\.txt$/.test(f))) {
     const text = await readText(path.join(root, l), MAX_CONFIG_BYTES, { findings, label: l })
-    const m = text && text.match(/^\s*(-i|--index-url|--extra-index-url|--trusted-host|-f|--find-links)\b\s*=?\s*(\S*)/m)
+    const m = text && text.match(/^[ \t]*(-i|--index-url|--extra-index-url|--trusted-host|-f|--find-links)\b[ \t]*=?[ \t]*(\S*)/m)
     if (m) {
       const knownIndex = KNOWN_PY_INDEXES.test(m[2] || '')
       findings.add({ id: 'PY-INDEX-OVERRIDE', severity: knownIndex ? 'low' : 'medium', file: l, evidence: m[0].trim().slice(0, 160),

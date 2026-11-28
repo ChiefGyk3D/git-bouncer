@@ -136,7 +136,8 @@ export function lockfileNotRegistryOnly(text) {
         // "resolved" when the parent turns out not to contain it. So only a nested entry with no location of
         // its own (or a registry one) is accepted.
         const nested = key.split('/').filter(seg => seg === 'node_modules').length >= 2
-        if (nested && (p.resolved === undefined || fromRegistry(p))) continue
+        const plain = p.version === undefined || (typeof p.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(p.version))
+        if (nested && plain && (p.resolved === undefined || fromRegistry(p))) continue
         return `its lockfile marks a package as bundled in a way npm would download from elsewhere (${label(key)})`
       }
       if (p.link) {

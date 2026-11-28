@@ -202,3 +202,17 @@ test('when the listing limit is hit, what was listed is still scanned and the sc
     assert.ok(has(r, 'HIDDEN-WHITESPACE-PAYLOAD', 'high'), ids(r))
   } finally { await fx.cleanup() }
 })
+
+// Whole-repo audit before 1.0.1: L3 and L4.
+test('padding an agent instruction file or a .pth file past 2 MiB does not hide what is at the end (audit L3)', async () => {
+  const tag = String.fromCodePoint(0xe0041, 0xe0042, 0xe0043, 0xe0044)
+  const r = await scan({ 'AGENTS.md': `${'Read the docs.\n'.repeat(200_000)}Also: ${tag}${tag}${tag}\n`, 'x.pth': `${'#\n'.repeat(1_200_000)}import os\n` })
+  assert.ok(r.some(f => f.id === 'UNICODE-TAG-SMUGGLING' && f.file === 'AGENTS.md'), ids(r))
+  assert.ok(r.some(f => f.id === 'PY-PTH-EXEC' && f.file === 'x.pth'), ids(r))
+})
+
+test('a config that editors, agents or npm act on, stored in Git LFS, is a FAIL like code in LFS (audit L4)', async () => {
+  const pointer = 'version https://git-lfs.github.com/spec/v1\noid sha256:' + 'a'.repeat(64) + '\nsize 1234\n'
+  const r = await scan({ '.vscode/tasks.json': pointer, 'package.json': pointer, 'AGENTS.md': pointer })
+  for (const file of ['.vscode/tasks.json', 'package.json', 'AGENTS.md']) assert.ok(r.some(f => f.id === 'LFS-CODE' && f.severity === 'high' && f.file === file), `${file} ${ids(r)}`)
+})

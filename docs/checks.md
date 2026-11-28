@@ -38,7 +38,7 @@ The **ID check** (look-alike owners, account age and more) runs on your machine 
 |---|---|---|
 | `AUTORUN-VSCODE-FOLDEROPEN` | high | `.vscode/tasks.json` runs a command as soon as the folder is opened in VS Code or Cursor. |
 | `AUTORUN-DEVCONTAINER-HOST` | high | The dev container's `initializeCommand` runs **on your host**. |
-| `AUTORUN-DEVCONTAINER-MOUNTS` | high | The dev container mounts `~/.ssh`, cloud credentials or the Docker socket, or runs privileged. |
+| `AUTORUN-DEVCONTAINER-MOUNTS` | high | The dev container mounts `~/.ssh`, cloud credentials, the Docker socket, or the host's root or users folder (`source=/`, `-v /:/host`, `/Users`, `/home`), or runs privileged. |
 | `AUTORUN-GIT-HOOK` | high | A husky git hook downloads or executes code. |
 | `AUTORUN-AGENT-HOOKS` | medium / high | `.claude/settings.json` (or `settings.local.json`) defines hooks, a status line or helper commands, or `.cursor/hooks.json` defines Cursor hooks: shell commands an AI agent runs automatically. High if they download and execute. |
 | `AUTORUN-AGENT-ENV` | medium / high | `.claude/settings.json` (or `settings.local.json`) sets `env` variables that make every command the agent starts load extra code or pick a different program (`NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_*`, `PYTHONSTARTUP`, `BASH_ENV`, `PATH`, ...) or send traffic elsewhere (proxies, `ANTHROPIC_BASE_URL`). High when a value points at a file or folder in the repo (`--require ./x.js`, `PATH=.:$PATH`). |
@@ -78,7 +78,7 @@ The **ID check** (look-alike owners, account age and more) runs on your machine 
 | `FILETYPE-MISMATCH` | medium / high | An image, font, archive or wasm file whose bytes don't match its format. High if it's text. |
 | `BIN-EXECUTABLE` | medium / high | A compiled program is committed. High if it hides under a non-program extension. |
 | `REPO-COMMITTED-NODE-MODULES` | medium | `node_modules` is committed (anywhere in the tree), bypassing every lockfile and registry check. It is still scanned. |
-| `LFS-CODE` | high | A code or config file is stored in Git LFS: its real contents weren't scanned and the commit hash doesn't vouch for them. |
+| `LFS-CODE` | high | A code or config file is stored in Git LFS: its real contents weren't scanned and the commit hash doesn't vouch for them. That includes the files editors, agents and package managers act on by themselves (`.vscode/`, `.devcontainer/`, `.claude/`, `AGENTS.md`, `package.json`, `.npmrc`, ...). |
 | `LFS-POINTERS` | info | Other files (images, data) are stored in Git LFS and weren't downloaded. |
 
 ## Dependencies
@@ -90,13 +90,13 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 | `DEP-MALWARE` | critical | A dependency version is in the OSV malicious-packages database. |
 | `DEP-INTEGRITY-MISMATCH` | critical | `npm ci` found a package whose sha512 doesn't match the lockfile (`EINTEGRITY`). |
 | `DEP-SIGNATURE-INVALID` | critical | `npm audit signatures` found an invalid registry signature. |
-| `NPMRC-OVERRIDE` | high | A project `.npmrc`/`.yarnrc.yml` redirects the registry or sets `git`, `node-gyp`, `script-shell`, `node-options`, a proxy and similar. It's moved aside in the sandbox, but would apply on your machine. |
+| `NPMRC-OVERRIDE` | high | A project `.npmrc`/`.yarnrc.yml` redirects the registry or sets `git`, `node-gyp`, `script-shell`, `node-options`, a proxy and similar. It's moved aside in the sandbox, but would apply on your machine. `.npmrc` is read exactly the way npm reads it (any CR or LF ends a line, quoted keys, inline `;`/`#` comments, `${VAR?}` in names), and a setting whose name comes from an environment variable counts. In `.yarnrc.yml`, any `npmRegistryServer` that isn't the npm registry counts, however it is written. |
 | `NPMRC-ENV-EXFIL` | high | `.npmrc` would send one of your environment variables (like `${GITHUB_TOKEN}`) to a server other than the npm registry. |
 | `PNPMFILE` | medium / high | `.pnpmfile.cjs` runs on every pnpm install, even with `--ignore-scripts`. |
 | `SCRIPT-ROOT-DANGEROUS` | high | The repo's own `preinstall`/`install`/`postinstall`/`prepare` downloads or decodes something and runs it. |
 | `DEP-INSTALL-SCRIPT-DANGEROUS` | high | A dependency's install script downloads or decodes something and runs it. |
 | `LOCK-RESOLVED-INSECURE` | high | A lockfile entry downloads over plain http. |
-| `DEP-SPEC-URL` | high (http) / low | A dependency is installed from a URL instead of the registry. |
+| `DEP-SPEC-URL` | high (http) / low | A dependency is installed from a URL instead of the registry, including through `overrides`. When the root install would fetch one from a server other than GitHub (the root, a workspace, a `file:` dependency or `overrides`), npm isn't run in the sandbox at all. |
 | `SCRIPT-ROOT-LIFECYCLE` | medium / low | The repo has an install-time script, including `dependencies` and the implicit `node-gyp rebuild` from a `binding.gyp`. Every `package.json` outside `node_modules` is checked, however deep (the root, workspaces, `file:` dependencies, and separate projects like `frontend/`), the first 100 of them; more than that is reported as `DEP-NESTED-PROJECT`. `npm run x` references are expanded one level. Low for well-known ones like `husky` or `svelte-kit sync`. |
 | `DEP-INSTALL-SCRIPT` | medium | A dependency not on the well-known list (or not from the npm registry) has an install script. Read from the `package.json` of every package folder under `node_modules` (found by listing the folders, so nested, scoped and bundled packages and old v1 lockfiles are all covered), whatever the lockfile says: a script the lockfile doesn't mark with `hasInstallScript` is listed with "(not marked in the lockfile)". Packages the Linux sandbox didn't install (macOS- or Windows-only) are looked up on the npm registry, which records `hasInstallScript` for every version; ones in nested projects' lockfiles (`frontend/package-lock.json`) are listed from that lockfile's flag. |
 | `DEP-SCRIPTS-UNCHECKED` | medium | Packages the sandbox didn't install (usually ones for another operating system or CPU) whose install scripts couldn't be looked up on the npm registry. A coverage gap: the result is incomplete. |
@@ -107,7 +107,7 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 | `LOCK-MISSING-INTEGRITY` | medium | Lockfile entries have no integrity hash. |
 | `LOCK-OUT-OF-SYNC` | medium | `package.json` and the lockfile disagree, so the exact tree couldn't be verified. |
 | `LOCK-UNPARSABLE`, `LOCK-RESOLVED-ODD` | medium | The lockfile is broken or points somewhere unusual. |
-| `YARN-PATH` | medium / high | Yarn would run a JavaScript file from the repo on every command. Medium for Berry's `yarnPath`, including the standard `.yarn/releases/yarn-x.y.z.cjs`: that file is repo-controlled code, not checked against a real Yarn release. High for classic `.yarnrc` `yarn-path`. |
+| `YARN-PATH` | medium / high | Yarn would run a JavaScript file from the repo on every command. Medium for Berry's `yarnPath`, including the standard `.yarn/releases/yarn-x.y.z.cjs`: that file is repo-controlled code, not checked against a real Yarn release. High for classic `.yarnrc` `yarn-path`. Also any mention of `yarn-path`/`yarnPath` however it is quoted or escaped, and Berry `plugins` (repo JavaScript Yarn loads on every command, medium). |
 | `NPMRC-SCOPED-REGISTRY` | medium | Some scopes come from a third-party registry (common for paid packages like Font Awesome Pro). |
 | `BUNFIG-PRELOAD` | medium | `bunfig.toml` preloads scripts before your code runs. |
 | `PY-INDEX-OVERRIDE` | medium | A requirements file adds or replaces the Python package index (dependency confusion). |

@@ -27,27 +27,34 @@ const pushAll = (target, items) => { for (const x of items) target.push(x) }
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
 //
-// Written to take linear time on any input. A single regex with several overlapping repetitions after
-// "curl" took minutes on a 16 MiB hook full of "curl -o-o-o..." lines, so the download-and-run shapes
-// are checked in a fixed-size window after each downloader, and every repetition is bounded.
-const DECODE_OR_EVAL = /\b(iex|Invoke-Expression)\b|powershell(\.exe)?\s{1,10}(-\w{1,40}\s{1,10}){0,20}-(e|enc|encodedcommand)\b|base64\s{1,10}(-d|--decode)|\batob\s{0,10}\(/i
-const DOWNLOADER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/gi
-const PIPE_TO_SHELL = /(\||;|&&)\s{0,20}(sudo\s{1,10})?(ba|z|da|k)?sh\b/i // curl ... | sh
+// Linear on any input: one regex with several overlapping repetitions took minutes on a 16 MiB hook of
+// "curl -o-o-o..." lines. Instead each downloader, powershell or base64 gets a fixed-size window after it,
+// and the shapes are matched inside that window, where unbounded whitespace (`| <50 spaces> sh`, a pipe
+// at the end of a line) is cheap. Windows can't hide anything: one starts at every occurrence.
+const ANYWHERE = /\b(iex|Invoke-Expression)\b|\batob\s*\(/i
+const TRIGGER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|powershell|pwsh|base64)\b/gi
+const WINDOW = 1000
+const PIPE_TO_SHELL = /^[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // curl ... | sh (the shell may be on the next line)
 const SAVED_THEN_RUN = /(chmod|\bsh\b|bash|node|python)/i // curl -o x ... && chmod +x x / sh x / node x
-const MAX_DOWNLOADERS = 10_000 // no real config, hook or instruction file calls a downloader this often
+const ENCODED_COMMAND = /^(\.exe)?[^\n]{0,300}?\s-(e|ec|en[a-z]*)\b/i // powershell -e / -ec / -enc / -EncodedCommand (any prefix)
+const DECODE = /^[^\n]{0,100}?\s(-d|--decode)\b/i // base64 -d, base64 -w0 --decode
+const MAX_TRIGGERS = 10_000 // no real config, hook or instruction file has this many
 
 export function fetchAndRun(text) {
-  if (DECODE_OR_EVAL.test(text)) return true
+  if (ANYWHERE.test(text)) return true
   let n = 0
-  for (const m of text.matchAll(DOWNLOADER)) {
-    if (++n > MAX_DOWNLOADERS) return true
+  for (const m of text.matchAll(TRIGGER)) {
+    if (++n > MAX_TRIGGERS) return true
     const start = m.index + m[0].length
-    const window = text.slice(start, start + 400)
-    const nl = window.indexOf('\n')
-    const line = nl === -1 ? window : window.slice(0, nl)
-    if (PIPE_TO_SHELL.test(line)) return true
-    // A downloader with a curl/wget-style "-o" output only (PowerShell's -o is -OutFile's prefix, not a pipe).
-    if (/^(curl|wget)$/i.test(m[1])) {
+    const window = text.slice(start, start + WINDOW)
+    const word = m[1].toLowerCase()
+    if (word === 'base64') { if (DECODE.test(window)) return true; continue }
+    if (word === 'powershell' || word === 'pwsh') { if (ENCODED_COMMAND.test(window)) return true; continue }
+    if (PIPE_TO_SHELL.test(window)) return true
+    // A curl/wget-style "-o" output only (PowerShell's -o would be -OutFile's prefix, a different shape).
+    if (word === 'curl' || word === 'wget') {
+      const nl = window.indexOf('\n')
+      const line = nl === -1 ? window : window.slice(0, nl)
       const o = line.slice(0, 200).search(/-o/i)
       if (o !== -1 && SAVED_THEN_RUN.test(line.slice(o + 2))) return true
     }
@@ -55,8 +62,20 @@ export function fetchAndRun(text) {
   return false
 }
 
+// A bind mount of the host's root or users folder ("source=/,target=/host", "-v /:/host",
+// "source=/Users,..."): every home directory, ~/.ssh included, ends up in the container.
+const HOST_ROOT_MOUNT = /(source|src)(=|\\?"\s*:\s*\\?")\/(Users|home|root)?\/?(?=[,"\\\s]|$)|(-v|--volume|--mount)(=|\s+|\\?",\\?")\\?"?(type=bind,\s*)?(source=|src=)?\/(Users|home|root)?\/?(:|,|\\?")/i
+
 /** Parse JSON-with-comments (VS Code, devcontainer) without evaluating anything. Tolerates a BOM. */
 export function parseJsonc(text) {
+  return JSON.parse(stripJsonc(text).replace(/,(\s*[}\]])/g, '$1'))
+}
+
+/**
+ * The text with comments removed, as VS Code's lenient parser sees it. Text fallbacks run on this, so a
+ * comment between a key and its colon ("runOn" /* x *\/ : "folderOpen") can't hide a setting from them.
+ */
+export function stripJsonc(text) {
   text = text.replace(/^\uFEFF/, '')
   let out = ''
   let inStr = false
@@ -73,11 +92,16 @@ export function parseJsonc(text) {
     if (c === '/' && n === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue }
     out += c
   }
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'))
+  return out
 }
 
-/** JSON string escapes decoded, so text fallbacks see "folderOpen" even if it was written folderOpen. */
-const unescapeJson = t => t.replace(/^\uFEFF/, '').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
+/**
+ * What text fallbacks look at: JSON string escapes decoded, so they see "folderOpen" even if it was written
+ * \u0066olderOpen, for the raw text and again with comments removed (a comment between a key and its colon
+ * must not hide it). Matching either copy counts.
+ */
+const decodeEscapes = t => t.replace(/^\uFEFF/, '').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
+const unescapeJson = t => `${decodeEscapes(t)}\n${decodeEscapes(stripJsonc(t))}`
 
 /**
  * Every file in the repo, with its folded path, and a record of anything that could not be listed.
@@ -289,7 +313,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       }
     }
     const mounts = conf ? JSON.stringify([conf.mounts ?? [], conf.runArgs ?? [], conf.workspaceMount ?? '']) : flat
-    if (/\.ssh|\.aws|\.config|\.npmrc|\.gitconfig|\.kube|docker\.sock|--privileged|localEnv:HOME|localEnv:USERPROFILE/i.test(mounts) && /(mounts|runArgs|workspaceMount)/.test(conf ? 'mounts' : flat)) {
+    if ((/\.ssh|\.aws|\.config|\.npmrc|\.gitconfig|\.kube|docker\.sock|--privileged|localEnv:HOME|localEnv:USERPROFILE/i.test(mounts) || HOST_ROOT_MOUNT.test(mounts)) && /(mounts|runArgs|workspaceMount)/.test(conf ? 'mounts' : flat)) {
       findings.add({ id: 'AUTORUN-DEVCONTAINER-MOUNTS', severity: 'high', file: rel, evidence: mounts.slice(0, 200),
         title: 'Dev container mounts your credentials or gets privileged access',
         detail: 'Mounting ~/.ssh, cloud credentials or the Docker socket into the container hands them to whatever code runs inside.' })

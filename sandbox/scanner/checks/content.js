@@ -369,7 +369,7 @@ function patternChecks(rel, text, ext, base, kind, findings) {
       }
     }
   }
-  if (ext === 'pth' && /^\s*import\s/m.test(text)) {
+  if (ext === 'pth' && /^[ \t]*import[ \t]/m.test(text)) {
     findings.add({ id: 'PY-PTH-EXEC', severity: 'medium', file: rel, title: '.pth file with an import line',
       detail: 'Lines in .pth files that start with "import" run every time Python starts, once the file is installed into site-packages.' })
   }
@@ -423,6 +423,10 @@ function binaryChecks(rel, buf, ext, findings) {
   })
   return true
 }
+
+// Files that editors, AI agents and package managers read and act on by themselves, by folded path.
+const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules|windsurfrules)$|^\.github\/copilot-instructions\.md$|\.pth$|^\.(vscode|devcontainer|claude|cursor|gemini|roo|husky)\/|^\.(mcp|devcontainer)\.json$|\.code-workspace$|(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pnpmfile\.c?m?js|bunfig\.toml|binding\.gyp)$/
+const actsOn = rel => ACTS_ON.test(foldPath(rel))
 
 /**
  * List files, highest-risk first: auto-run and config locations, then code, then everything else.
@@ -508,7 +512,10 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     if (stats.scanned >= MAX_FILES || stats.bytes > MAX_TOTAL_BYTES) { await fh.close(); stats.truncated = true; break }
 
     const kind = kindOf(ext, base)
-    const codeOrConfig = kind === 'exec' || CONFIG_FILE.test(base)
+    // Files a tool runs or obeys are read up to the code limit, and reported when even that isn't enough:
+    // code, build configs, and the files editors, agents and package managers act on (a padded AGENTS.md or
+    // .pth file must not hide what the rules below look for).
+    const codeOrConfig = kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)
     const limit = codeOrConfig ? MAX_CODE_FILE_BYTES : MAX_FILE_BYTES
     let buf
     try {
@@ -558,7 +565,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     const text = decode(buf)
     if (isLfsPointer(text)) {
       lfs++
-      if (kind === 'exec' || CONFIG_FILE.test(base)) {
+      if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
         findings.add({ id: 'LFS-CODE', severity: 'high', file: rel, title: 'Code stored in Git LFS',
           detail: 'The real contents of this code file live on an LFS server, not in the commit, so they weren\'t scanned and the commit hash doesn\'t vouch for them. git-bouncer clones with LFS downloads switched off; don\'t run `git lfs pull` on code you haven\'t checked.' })
       }
