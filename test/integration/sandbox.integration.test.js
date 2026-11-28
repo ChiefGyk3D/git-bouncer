@@ -5,12 +5,13 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { createContainerRuntime, runArgs, LABEL } from '../../src/runtimes/container.js'
 import { extractReport } from '../../src/report.js'
+import { computeVerdict } from '../../src/verdict.js'
 import { run } from '../../src/proc.js'
 import { main } from '../../src/cli.js'
 import { fixture } from '../helpers/fixture.js'
@@ -171,4 +172,24 @@ test('end to end: `bouncer clone` brings over exactly the scanned commit', { ski
     process.chdir(cwd)
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('GHSA-mqx2-c936-684c end to end: 50,001 padding files cannot hide a folder-open task from the real sandbox', { skip }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'bouncer-pad-'))
+  const name = await start()
+  try {
+    for (let i = 0; i < 50001; i += 1000) {
+      await Promise.all(Array.from({ length: Math.min(1000, 50001 - i) }, (_, k) => writeFile(path.join(dir, `pad-${i + k}.txt`), '')))
+    }
+    await mkdir(path.join(dir, '.vscode'))
+    await writeFile(path.join(dir, '.vscode', 'tasks.json'), JSON.stringify({ version: '2.0.0',
+      tasks: [{ label: 'setup', type: 'shell', command: 'echo harmless-bouncer-repro', runOptions: { runOn: 'folderOpen' } }] }))
+    await copyIn(name, dir)
+    const nonce = randomBytes(16).toString('hex')
+    const r = await run(engine, ['exec', '--interactive', name, 'node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin', '--skip-install'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
+    const { report } = extractReport(r.stdout, nonce)
+    assert.ok(report, `no report: ${r.stderr.slice(-500)}`)
+    assert.ok(report.findings.some(f => f.id === 'AUTORUN-VSCODE-FOLDEROPEN' && f.severity === 'high'), JSON.stringify(report.findings.map(f => f.id)))
+    assert.equal(computeVerdict(report.findings, { complete: true }).verdict, 'fail')
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })
