@@ -31,6 +31,7 @@ git bouncer <url>        # the same thing, as a git subcommand
 - **Runs when you open the folder:** VS Code tasks set to `folderOpen`, dev container commands that run on your host, AI-agent hooks and MCP servers.
 - **Runs when you install:** every install script npm would run (including `binding.gyp` builds and workspace scripts), plus `.npmrc`, `.yarnrc` and `.pnpmfile.cjs` tricks that work even with `--ignore-scripts`.
 - **Poisoned dependencies:** known-malicious packages (OSV), checksum mismatches against the lockfile, invalid registry signatures, typosquats, packages from outside the registry.
+- **.NET repos:** MSBuild hooks in the project (`<Exec>`, inline C# tasks, restore hooks, analyzer DLLs), `nuget.config` feeds and credential tricks, custom MSBuild SDKs, and the build files, PowerShell scripts and analyzers inside **every NuGet package the project would restore**, downloaded from nuget.org and read as data. MSBuild runs package build files on `dotnet build` and as soon as Visual Studio, Rider or C# Dev Kit opens the project, which is how the fake .NET take-home campaign got in. git-bouncer never restores or builds .NET projects for you.
 - **Hidden code:** payloads pushed off-screen with whitespace, decode-then-execute, fake font files that are JavaScript, blockchain command-and-control, invisible Unicode and Trojan Source.
 - **Git tricks:** symlinks out of the repo, `.git` look-alike paths, case collisions, odd submodules. The clone itself happens inside the sandbox, because malicious repos have attacked `git clone` itself.
 

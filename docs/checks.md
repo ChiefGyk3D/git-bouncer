@@ -67,8 +67,8 @@ The **ID check** (look-alike owners, account age and more) runs on your machine 
 | `PY-PTH-EXEC` | medium | A `.pth` file with an import line (runs on every Python start once installed). |
 | `PY-CODEC-DECLARATION` | high | A Python file declares a source encoding like UTF-7, which hides statements from anyone reading it as UTF-8. |
 | `MSBUILD-RESPONSE-FILE` | medium | `Directory.Build.rsp` adds options (including loggers, which are DLLs) to every `dotnet build`. |
-| `MSBUILD-EXEC` | medium / high | MSBuild `<Exec>`/`<UsingTask>` runs on `dotnet build`. High if it downloads an executable. |
-| `IOC-MATCH` | critical | A wallet address, C2 IP, campaign marker, file name, or package/repo name from public reporting on an active campaign (dated snapshot, sources cited in `sandbox/scanner/checks/iocs.js`). |
+| `MSBUILD-EXEC` | medium / high | MSBuild `<Exec>`/`<UsingTask>` runs on `dotnet build`, and in the design-time builds Visual Studio, Rider and C# Dev Kit run when the project is opened. High if it downloads an executable. More .NET checks are in [.NET projects and NuGet packages](#net-projects-and-nuget-packages). |
+| `IOC-MATCH` | critical | A wallet address, C2 IP, campaign marker, file name, or package/repo name from public reporting on an active campaign (dated snapshot, sources cited in `sandbox/scanner/checks/iocs.js`). NuGet names are matched in every kind of reference (`PackageReference`, `PackageVersion`, `GlobalPackageReference`, `PackageDownload`, `packages.config`, MSBuild SDKs, lockfiles, local tools), and file names inside downloaded NuGet packages too. |
 
 ## Files that aren't what they claim
 
@@ -119,6 +119,40 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 | `LOCK-RESOLVED-GIT`, `LOCK-WEAK-INTEGRITY` | low | Git dependencies (no registry signatures) or SHA-1-only integrity. |
 | `DEP-INSTALL-SCRIPT-KNOWN` | info | Well-known packages with install scripts (esbuild, sharp, …). |
 
+## .NET projects and NuGet packages
+
+MSBuild runs targets from the project files, from the `Directory.Build.*` files around them, and from **every NuGet package the project uses**: each package's `build/`, `buildTransitive/` and `buildMultiTargeting/` folders are imported into the build automatically. Visual Studio, Rider and VS Code's C# Dev Kit run "design-time builds" as soon as a project is opened, so those targets can run before you type anything. The fake .NET take-home campaign ([The Hacker News, citing Socket, Nov 2026](https://thehackernews.com/2026/11/13-malicious-nuget-packages-turn-fake.html)) hid its loader in exactly those package targets.
+
+So for a .NET repo, the sandbox:
+
+- reads every project file, `Directory.Build.props/targets`, `Directory.Packages.props` (central package management), `packages.config`, `packages.lock.json`, `nuget.config`, `global.json` and `dotnet-tools.json` **as text**. Nothing runs MSBuild or `dotnet`, and nothing is evaluated: a version written as `$(SomeVersion)` is looked up in the repo's simple `<PropertyGroup>`s (every value it might have, conditions ignored), and anything that needs real evaluation is reported as unresolved;
+- resolves every package reference **against nuget.org only** (never a feed the repo names), the way NuGet does: the lowest version that satisfies the range, the newest match for a floating `1.*`, then each package's own dependencies from its `.nuspec`. Dependencies are followed for **every** target framework a package lists, so this checks a superset of what one project would restore;
+- downloads each package and reads it **as data**, in memory: build files, `tools/*.ps1` and `analyzers/`. Nothing in a package is run;
+- writes every package it resolved into a NuGet lockfile outside the repo, so the OSV known-malware check covers .NET packages even when the repo has no `packages.lock.json`. A reference to a package nuget.org no longer has is still checked: nuget.org deletes malicious packages, but their OSV advisories stay.
+
+Packages whose owner holds a **verified ID prefix** on nuget.org (Microsoft, xunit, Serilog, Grpc, ...), plus a short documented list of well-known analyzers (StyleCop, NUnit), have their build steps and analyzers noted rather than flagged, unless something in them downloads or launches a program.
+
+| ID | Severity | What it means |
+|---|---|---|
+| `DEP-NUGET-BUILD-HOOK` | medium / high | A NuGet package's build files run commands (`<Exec>`), custom tasks (`<UsingTask>`) or downloads during the build. High if they download, decode or launch something (PowerShell `-enc`, `rundll32`, `osk.exe`, a URL to an `.exe`), or if a package from an unverified owner runs a program it ships. Transitive packages say which package pulled them in. |
+| `DEP-NUGET-PS-SCRIPT` | medium / high | A package ships `tools/init.ps1` or `install.ps1`, which Visual Studio runs when a solution using it is opened or the package is added (`packages.config` projects). High if the script downloads or runs code, whoever the owner is. |
+| `DEP-NUGET-ANALYZER` | medium | A package from an unverified owner adds analyzer DLLs, compiled code that runs inside the compiler on every build and in the IDE as soon as the project is opened. |
+| `NUGET-SOURCE` | medium / high | `nuget.config` adds a package feed other than nuget.org (high over plain http), or a proxy. Packages from another feed skip nuget.org's malware removal and signatures, and a higher version of a public name on another feed can win ("dependency confusion"). Only nuget.org's copies are inspected, so this is also a coverage gap. |
+| `NUGET-ENV-EXFIL` | high | `nuget.config` fills a feed credential from one of your environment variables (`%GITHUB_TOKEN%`) and sends it to a feed other than nuget.org. |
+| `NUGET-REPO-PACKAGES` | medium / high | `globalPackagesFolder`, `repositoryPath` or a fallback folder points inside the repo. NuGet uses what it finds there without downloading or verifying it again. High when the repo already ships packages in that folder. |
+| `NUGET-TOKEN` | medium | A feed password is committed in `nuget.config`. |
+| `NUGET-CUSTOM-SDK` | low / medium | A project uses an MSBuild SDK delivered through NuGet (`Sdk="Name/1.0"`, `<Sdk>`, `<Import Sdk>`, or `global.json` `msbuild-sdks`). Its build files are part of every build and design-time build; the SDK package is inspected like any other. Low when its owner is verified and nothing in it is dangerous. |
+| `DOTNET-SDK-PATH` | high | `global.json` `sdk.paths` (new in .NET 10) points `dotnet` at an SDK folder the repo chooses, so every `dotnet` command, even `dotnet --version`, runs SDK code the repo supplied. |
+| `MSBUILD-DOWNLOAD` | medium / high | A repo build file uses MSBuild's `DownloadFile` task. High if it downloads a program. |
+| `MSBUILD-INLINE-CODE` | high | A repo build file defines an inline C# task (`RoslynCodeTaskFactory`) that starts processes, downloads, or loads code at run time. MSBuild compiles and runs it during the build. |
+| `MSBUILD-RESTORE-HOOK` | medium / high | A repo build file hooks commands into `dotnet restore` (or `InitialTargets`), which people expect to only download packages, and which an IDE triggers when it opens the project. |
+| `MSBUILD-ANALYZER` | medium / high | The project loads an analyzer DLL into the compiler and IDE (high when that DLL is committed to the repo), or builds a source generator from the repo (`OutputItemType="Analyzer"`). |
+| `DEP-NUGET-FLOATING` | low | A floating version (`1.*`) takes the newest match at restore time, so a later restore can get a version that was never checked. Today's match was inspected. |
+| `DOTNET-LOCAL-TOOLS` | low | `dotnet-tools.json` pins local tools (run with `dotnet tool run`). Their names and versions go to the known-malware checks; the tools themselves aren't inspected. |
+| `DEP-NUGET-KNOWN-HOOKS` | info | Packages from verified owners (or the well-known analyzer list) that run build steps, scripts or analyzers, with nothing dangerous in them. |
+
+The `.NET` coverage gaps (`DEP-NUGET-UNRESOLVED`, `DEP-NUGET-MISSING`, `DEP-NUGET-INCOMPLETE`) are listed under [Coverage](#coverage). `DEP-INTEGRITY-MISMATCH` and `DEP-MALWARE` above also apply to NuGet: a `packages.lock.json` `contentHash` (NuGet's hash of the package without its repository signature) that doesn't match what nuget.org serves is critical.
+
 ## Coverage
 
 | ID | Severity | What it means |
@@ -127,6 +161,9 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 | `SCAN-UNREADABLE` | medium | Files or folders that couldn't be read, so they weren't scanned. In a fresh checkout everything should be readable. A coverage gap: the result is incomplete. |
 | `SCAN-LARGE-CODE-FILE` | medium | A code or build-config file is over 16 MiB (or `package.json`, a lockfile, `.npmrc` and similar are over the size the dependency checks read), so only part of it was checked. Padding a file past a scanner's limit is a known way to hide a payload. A coverage gap: the result is incomplete. |
 | `SCAN-LARGE-FILES` | info | Data files over 2 MiB had only their first 2 MiB checked. Code and config files are read up to 16 MiB. |
+| `DEP-NUGET-UNRESOLVED` | medium | A NuGet reference couldn't be pinned to a version without running MSBuild: its name or version comes from a property git-bouncer couldn't find, a property function, or a malformed range. That package wasn't checked. A coverage gap: the result is incomplete. |
+| `DEP-NUGET-MISSING` | medium | nuget.org has no matching version of a referenced package. It comes from another feed, was never published, or was deleted (nuget.org deletes malicious packages). It wasn't inspected, though its name and version still went to the known-malware checks. A coverage gap: the result is incomplete. |
+| `DEP-NUGET-INCOMPLETE` | medium | Part of the .NET check couldn't finish: nuget.org was unreachable, a download failed or was over a limit (200 MiB per package, 2 GiB and 1,500 packages in total, 10 minutes), a package archive was malformed, a .NET file couldn't be read, or packages may come from feeds other than nuget.org. A coverage gap: the result is incomplete. |
 | `SCAN-FINDINGS-TRUNCATED` | info | More findings existed than the report lists (25 per rule, 400 total). The verdict already counts the listed ones. |
 
 ## Adding a check
