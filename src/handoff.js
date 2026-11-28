@@ -3,15 +3,16 @@
 // only when the sandbox actually exercised the same install.
 //
 // Time-of-check vs time-of-use: between the scan and this clone, the repo's owner could push something
-// new, so we check out the commit SHA the sandbox scanned and verify the commit and tree IDs. Git object
-// IDs are hashes of content. With filters, hooks and LFS switched off (below), what git writes to disk is
-// exactly what it stores, so matching IDs mean matching files.
+// new, or serve this machine different data than it served the sandbox. So nothing is cloned: an empty
+// repository is created and only the commit the sandbox scanned is fetched, by its ID, and the commit and
+// tree IDs are verified. Git object IDs are hashes of content. With filters, hooks and LFS switched off
+// (below), what git writes to disk is exactly what it stores, so matching IDs mean matching files.
 //
 // Nothing here runs inside the new folder until it's verified, and nothing ever resolves a program from
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
-import { lstat, rm, writeFile, readdir } from 'node:fs/promises'
+import { lstat, rm, writeFile, readdir, readFile } from 'node:fs/promises'
 import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which } from './proc.js'
@@ -30,12 +31,42 @@ export const HOST_GIT = [
   // A link can't redirect a later tool (npm, your editor) to files the scan never looked at.
   '-c', 'core.symlinks=false',
 ]
-const gitEnv = () => ({
-  ...process.env,
+// The environment every host program starts with: what processes need to run at all, where your own
+// config lives, and your own network setup (proxies, the certificate authorities you trust). Nothing
+// else from your shell is passed on. That drops variables that make git ask some other program for a
+// password (GIT_ASKPASS, SSH_ASKPASS: VS Code terminals, dev containers and Codespaces set these, and
+// they answer for any host), run a program to connect (GIT_PROXY_COMMAND), skip TLS checks
+// (GIT_SSL_NO_VERIFY), add config behind our back (GIT_CONFIG_PARAMETERS), or reach your ssh agent.
+const BASE_ENV = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+  'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR'])
+const GIT_EXTRA_ENV = new Set(['GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'CURL_CA_BUNDLE'])
+// Node version managers (nvm, Volta, asdf, fnm, corepack) need these to start the npm you installed.
+const NODE_EXTRA_ENV = new Set(['NODE_EXTRA_CA_CERTS', 'NVM_DIR', 'NVM_BIN', 'NVM_INC', 'VOLTA_HOME', 'ASDF_DIR', 'ASDF_DATA_DIR',
+  'FNM_DIR', 'FNM_MULTISHELL_PATH', 'COREPACK_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME'])
+const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE|SESSION|AUTH)/i
+
+function pickEnv(env, keep) {
+  const out = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string' || SECRET_NAME.test(k)) continue
+    if (BASE_ENV.has(k.toUpperCase()) || /^LC_[A-Z]+$/i.test(k) || keep(k)) out[k] = v
+  }
+  return out
+}
+
+// Fixed git settings that apply to every host git process, including ones npm starts.
+const GIT_FIXED_ENV = {
   GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https',
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_ATTR_NOSYSTEM: '1', GIT_LFS_SKIP_SMUDGE: '1',
   GIT_CONFIG_COUNT: '0',
-})
+}
+
+/** Environment for host git: an allowlist (see BASE_ENV) plus the fixed hardening. */
+export function hostGitEnv(env = process.env) {
+  return { ...pickEnv(env, k => GIT_EXTRA_ENV.has(k.toUpperCase())), ...GIT_FIXED_ENV }
+}
 
 export class HandoffError extends Error {}
 
@@ -57,6 +88,94 @@ export function validateGeneratedLockfile(text) {
     }
   }
   return text
+}
+
+/**
+ * Why the repo's own npm lockfile isn't safe to install from on this machine, or null when it is: every
+ * package from the npm registry over https, pinned by a sha512 hash. Then host npm never contacts another
+ * server and never runs git (a git dependency makes npm run git against whatever repository the lockfile
+ * names, with your machine's network access). Workspace folders and links inside the repo are fine.
+ * @returns {string|null}
+ */
+export function lockfileNotRegistryOnly(text) {
+  let lock
+  try { lock = JSON.parse(text) } catch { return 'its lockfile is not valid JSON' }
+  if (!lock || typeof lock !== 'object' || Array.isArray(lock)) return 'its lockfile has an unexpected format'
+  const fromRegistry = p => typeof p.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) &&
+    typeof p.integrity === 'string' && /^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)
+  // A relative path that stays inside the repo (workspace folders, links to them).
+  const inside = r => typeof r === 'string' && r !== '' && !/^([A-Za-z]:|[\\/])/.test(r) && !/^\.\.(\/|$)/.test(path.posix.normalize(r.replace(/\\/g, '/')))
+  const label = k => String(k).slice(0, 80)
+  if (lock.packages && typeof lock.packages === 'object') {
+    for (const [key, p] of Object.entries(lock.packages)) {
+      if (key === '') continue
+      if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(key)})`
+      if (!key.split('/').includes('node_modules')) {
+        if (inside(key)) continue // a workspace folder in the repo
+        return `its lockfile lists a project outside the repo (${label(key)})`
+      }
+      if (p.inBundle || p.bundled) continue // ships inside its parent's tarball, which is hash-checked
+      if (p.link) {
+        if (inside(p.resolved)) continue
+        return `its lockfile links a package to a folder outside the repo (${label(key)})`
+      }
+      if (!fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(key)})`
+    }
+    return null
+  }
+  if (lock.dependencies && typeof lock.dependencies === 'object') { // lockfileVersion 1
+    const stack = [lock.dependencies]
+    let n = 0
+    while (stack.length) {
+      for (const [name, p] of Object.entries(stack.pop())) {
+        if (++n > 500_000) return 'its lockfile is too large to check'
+        if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(name)})`
+        if (!p.bundled && !fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(name)})`
+        if (p.dependencies && typeof p.dependencies === 'object') stack.push(p.dependencies)
+      }
+    }
+    return null
+  }
+  return 'its lockfile lists no packages'
+}
+
+/** The repo's lockfile npm ci would use, read as text; undefined when it is not a plain file or too large. */
+async function readRepoLockfile(dest) {
+  for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) { // npm prefers the shrinkwrap
+    const file = path.join(dest, name)
+    const st = await lstat(file).catch(() => null)
+    if (!st) continue
+    if (!st.isFile() || st.size > 64 * 1024 * 1024) return undefined
+    return readFile(file, 'utf8')
+  }
+  return null
+}
+
+// A branch name git-bouncer is willing to create: plain characters, nothing git or a shell treats specially.
+const BRANCH = /^(?!-)(?!\.)(?!.*\.\.)(?!.*@\{)(?!.*\/\/)(?!.*\/\.)(?!.*\.lock(\/|$))(?!.*[/.]$)[A-Za-z0-9._/-]{1,200}$/
+/** The name itself when it is a usable branch name, else null (the checkout is then a detached HEAD). */
+export const branchName = name => (typeof name === 'string' && name !== 'HEAD' && BRANCH.test(name) ? name : null)
+
+/**
+ * The git commands that bring the scanned commit onto this machine (exported so tests can check them).
+ * Nothing is downloaded until we know exactly what we want: an empty repository, then only the one commit
+ * the sandbox scanned, by its ID. A `git clone` would first download whatever the server chose to send,
+ * history included, and let this machine's git parse all of it before anything was compared with the scan.
+ * `fallback` asks for the scanned branch by name instead, for servers that won't serve a commit by its ID;
+ * its result is only used if it is the scanned commit.
+ */
+export function fetchSteps({ url, dest, commit, ref }) {
+  const fetch = want => ['-C', dest, 'fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', 'origin', '--', want]
+  return {
+    init: [
+      ['-c', 'init.defaultBranch=main', 'init', '--quiet', '--', dest],
+      // A config value, not an argument, so the URL can never be read as an option (as in the sandbox).
+      ['-C', dest, 'config', 'remote.origin.url', url],
+      ['-C', dest, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
+    ],
+    fetch: fetch(commit),
+    fallback: fetch(ref || 'HEAD'),
+  }
 }
 
 const SCRIPT_FINDINGS = new Set(['SCRIPT-ROOT-LIFECYCLE', 'SCRIPT-ROOT-DANGEROUS', 'DEP-INSTALL-SCRIPT', 'DEP-INSTALL-SCRIPT-DANGEROUS', 'DEP-INSTALL-SCRIPT-KNOWN'])
@@ -81,15 +200,13 @@ export function manualInstallHint(kind, { berry = false } = {}) {
   return { npm: 'npm ci --ignore-scripts', pnpm: 'pnpm install --frozen-lockfile --ignore-scripts', bun: 'bun install --frozen-lockfile --ignore-scripts' }[kind] || null
 }
 
-/** Environment for the install: what package managers need, minus every token and credential we can name. */
+/**
+ * Environment for the install: the same allowlist as host git, plus what Node version managers need and
+ * your own npm settings (npm_config_*, which npm would also read from your ~/.npmrc). Anything named like a
+ * token or password is removed even then.
+ */
 export function installEnv(env = process.env) {
-  const out = {}
-  const secret = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE|SESSION|AUTH)/i
-  for (const [k, v] of Object.entries(env)) {
-    if (secret.test(k) || /^(AWS_|AZURE_|GOOGLE_|GCLOUD_|CLOUDSDK_|GH_|GITHUB_|NPM_CONFIG__AUTH|npm_config__auth)/i.test(k)) continue
-    out[k] = v
-  }
-  return out
+  return pickEnv(env, k => NODE_EXTRA_ENV.has(k.toUpperCase()) || (/^npm_config_/i.test(k) && !/^npm_config__/i.test(k)))
 }
 
 /**
@@ -125,7 +242,7 @@ export async function handoff({ target, report, findings, dir, install, runtime,
   // Resolve the programs we'll run BEFORE the clone exists, from absolute PATH entries only.
   const gitBin = await which('git')
   if (!gitBin) throw new HandoffError('git is not installed')
-  const git = (args, timeoutMs = 15 * 60_000) => run(gitBin, [...HOST_GIT, ...args], { cwd, env: gitEnv(), timeoutMs })
+  const git = (args, timeoutMs = 15 * 60_000) => run(gitBin, [...HOST_GIT, ...args], { cwd, env: hostGitEnv(), timeoutMs })
 
   const commit = report.target.commit
   const tree = report.target.tree
@@ -133,26 +250,37 @@ export async function handoff({ target, report, findings, dir, install, runtime,
 
   let created = false
   try {
-    out.step(`Cloning to ./${dir} at the scanned commit ${commit.slice(0, 12)}`)
+    out.step(`Fetching the scanned commit ${commit.slice(0, 12)} into ./${dir}`)
     const isSha = /^[0-9a-f]{40}$/.test(target.ref || '')
     const ref = target.ref && !isSha ? target.ref : null
+    const steps = fetchSteps({ url: target.url, dest, commit, ref })
     created = true
     onCreated(dest)
-    const clone = await git(['clone', '--no-checkout', '--no-recurse-submodules', ...(ref ? ['--branch', ref] : []), '--', target.url, dest])
-    if (clone.code !== 0) throw new HandoffError(`git clone failed: ${clone.stderr.trim().split('\n').pop()}`)
-
-    // The scanned commit must be exactly where we're about to check out.
-    if (isSha) {
-      if ((await git(['-C', dest, 'cat-file', '-e', `${commit}^{commit}`])).code !== 0) {
-        if ((await git(['-C', dest, 'fetch', '--no-tags', 'origin', commit])).code !== 0) throw new HandoffError('could not fetch the scanned commit')
-      }
-    } else {
-      const head = (await git(['-C', dest, 'rev-parse', 'HEAD'])).stdout.trim()
-      if (head !== commit) {
-        throw new HandoffError(`the repository changed after the scan (now at ${head.slice(0, 12)}, scanned ${commit.slice(0, 12)}). Run git-bouncer again to check the new version.`)
+    for (const args of steps.init) {
+      const r = await git(args)
+      if (r.code !== 0) throw new HandoffError(`could not create the repository: ${r.stderr.trim().split('\n').pop()}`)
+    }
+    let fetched = await git(steps.fetch)
+    if (fetched.code !== 0 && !isSha) {
+      // This server won't hand out a commit by its ID. Ask for the branch by name (still one commit), and
+      // accept it only if it is still the commit that was scanned.
+      fetched = await git(steps.fallback)
+      if (fetched.code === 0) {
+        const head = (await git(['-C', dest, 'rev-parse', '--verify', '--quiet', 'FETCH_HEAD^{commit}'])).stdout.trim()
+        if (head !== commit) {
+          throw new HandoffError(`the repository changed after the scan (now at ${head.slice(0, 12) || '?'}, scanned ${commit.slice(0, 12)}). Run git-bouncer again to check the new version.`)
+        }
       }
     }
-    const co = await git(['-C', dest, 'checkout', '--quiet', ...(isSha ? ['--detach', commit] : [])])
+    if (fetched.code !== 0) throw new HandoffError(`could not fetch the scanned commit: ${fetched.stderr.trim().split('\n').pop()}`)
+    if ((await git(['-C', dest, 'cat-file', '-e', `${commit}^{commit}`])).code !== 0) throw new HandoffError('the server did not send the scanned commit')
+
+    // Check it out on a branch named like the one that was scanned. A commit asked for by its ID gets a
+    // detached HEAD: putting it on a branch named after the default branch would say it is that branch.
+    const branch = isSha ? null : branchName(ref ?? report.target.defaultBranch)
+    let co = branch ? await git(['-C', dest, 'checkout', '--quiet', '-b', branch, commit, '--']) : null
+    const onBranch = co?.code === 0
+    if (!onBranch) co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
     if (co.code !== 0) throw new HandoffError(`checkout failed: ${co.stderr.trim().split('\n').pop()}`)
     const [nowCommit, nowTree] = (await git(['-C', dest, 'rev-parse', 'HEAD', 'HEAD^{tree}'])).stdout.trim().split('\n')
     if (nowCommit !== commit || nowTree !== tree) throw new HandoffError('the checked-out files do not match what was scanned')
@@ -165,6 +293,7 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     }
     const links = (await git(['-C', dest, 'ls-files', '-s'])).stdout.split('\n').filter(l => l.startsWith('120000 ')).length
     out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and the files on disk match the commit (written with filters, hooks, LFS and symlinks off)`)
+    out.note(`This is a one-commit copy of exactly what was scanned${onBranch ? `, on branch ${branch}` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow\` or \`git pull\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
     if (links) out.note(`${links} symlink(s) were written as plain text files holding their targets. After reviewing them, restore real links with: cd ${dir} && git config core.symlinks true && git checkout -- .`)
     created = false // from here on, the folder is the user's
     onCreated(null)
@@ -179,7 +308,13 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       links ? 'the repo contains symlinks, and npm would follow them once they are restored' :
       pm.kind !== 'npm' ? `${pm.kind} projects aren't installed automatically (the sandbox only exercises npm)` :
       !pm.installed ? 'the sandbox could not install this project, so its install was never checked' :
-      steering.length ? `the repo ships ${steering.join(', ')}, which can change what the package manager runs` : null
+      steering.length ? `the repo ships ${steering.join(', ')}, which can change what the package manager runs` :
+      pm.generatedLockfile ? null : await (async () => {
+        const text = await readRepoLockfile(dest)
+        if (text === undefined) return 'its lockfile is not a plain file, or is too large to check'
+        if (text === null) return 'the repo has no lockfile here'
+        return lockfileNotRegistryOnly(text)
+      })()
     if (reason) {
       const hint = manualInstallHint(pm.kind, { berry: present.has('.yarnrc.yml') })
       out.note(`Dependencies were not installed: ${reason}. Review it, then run: cd ${dir} && ${hint}`)
@@ -208,7 +343,8 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     }
     const [, args] = installCommand('npm', { ignoreScripts })
     out.step(`Installing dependencies: npm ${args.join(' ')}`)
-    const [cmd, cmdArgs, extraEnv] = [npm.cmd, [...npm.args, ...args], {}]
+    // npm runs with the same allowlisted environment, and any git it starts gets the same hardening.
+    const [cmd, cmdArgs, extraEnv] = [npm.cmd, [...npm.args, ...args], GIT_FIXED_ENV]
     const r = await run(cmd, cmdArgs, { cwd: dest, env: { ...installEnv(), ...extraEnv }, inherit: true, timeoutMs: 60 * 60_000 })
     if (r.code !== 0) {
       out.note(`npm exited with code ${r.code}; the code is cloned, dependencies may be incomplete.`)
