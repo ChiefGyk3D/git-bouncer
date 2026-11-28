@@ -690,6 +690,8 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       const spec = el.attrs.versionoverride ?? el.attrs.version ?? childText(el.body, 'VersionOverride') ?? childText(el.body, 'Version')
       // With central package management the version lives in Directory.Packages.props (added above).
       if (spec === null && el.tag.toLowerCase() === 'packagereference' && central.has(id.toLowerCase())) continue
+      // <PackageReference Update="X" PrivateAssets="all" /> only changes an item declared elsewhere.
+      if (spec === null && !el.attrs.include) continue
       addRef(id, spec, rel, el.tag)
     }
     const project = elements(t, ['Project'])[0]
@@ -800,6 +802,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const reported = new Set()
   const sdkKeys = new Set()
   const hookFindings = new Map()
+  const iocDeps = new Set()
   let capped = false
   if (flat) {
     const nupkgUrl = (idLower, v) => `${flat}${encodeURIComponent(idLower)}/${encodeURIComponent(v)}/${encodeURIComponent(idLower)}.${encodeURIComponent(v)}.nupkg`
@@ -870,7 +873,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
           if (r.error) { gaps.push(`${q.id} ${got.version} could not be inspected (${r.error})`); return }
           for (const f of r.iocFindings) findings.add({ ...f, file: q.file })
           hookFindings.set(got.key, { ...r, id: q.id, version: got.version, via: q.via, file: q.file })
-          for (const [depId, depSpec] of r.deps) next.push({ id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false })
+          for (const [depId, depSpec] of r.deps) {
+            const c = ioc.nuget.get(depId.toLowerCase())
+            if (c && !iocDeps.has(depId.toLowerCase())) {
+              iocDeps.add(depId.toLowerCase())
+              findings.add({ id: 'IOC-MATCH', severity: 'critical', file: q.file, evidence: `NuGet package: ${depId} (needed by ${q.id} ${got.version})`,
+                title: `Depends on a NuGet package named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
+            }
+            next.push({ id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false })
+          }
         } catch (e) {
           if (e instanceof FeedError) gaps.push(`${q.id}: ${e.message}`)
           else if (e instanceof SyntaxError) gaps.push(`${q.id}: nuget.org sent a version list that is not valid JSON`)
@@ -955,7 +966,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     await writeFile(osvLockfile, JSON.stringify({ version: 1, dependencies: groups }), { mode: 0o600 })
   }
   return {
-    found: true, projects: byKind.project.length, packages: reported.size, osvLockfile,
+    found, projects: byKind.project.length, packages: reported.size, osvLockfile,
     cleanup: async () => { if (dir) await rm(dir, { recursive: true, force: true }) },
   }
 }

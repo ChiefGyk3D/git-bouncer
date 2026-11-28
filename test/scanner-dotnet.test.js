@@ -348,3 +348,24 @@ test('the resolved .NET packages go to OSV first, and a MAL- advisory there is c
     await r.cleanup()
   } finally { await fx.cleanup(); await osv.cleanup() }
 })
+
+test('Update= items without a version change metadata only, and are not fetched', async () => {
+  const r = await scan({
+    'Directory.Build.targets': '<Project><ItemGroup><PackageReference Update="Lib.A" PrivateAssets="all" /></ItemGroup></Project>',
+    'A.csproj': proj('<PackageReference Include="Lib.A" Version="1.0.0" />'),
+  }, { packages: { 'Lib.A@1.0.0': makeNupkg({ id: 'Lib.A', version: '1.0.0' }) } })
+  assert.ok(!r.calls.some(u => u.endsWith('/lib.a/index.json')), r.calls.join(' '))
+  assert.deepEqual(osvNames(r.osv), ['Lib.A@1.0.0'])
+})
+
+test('a transitive dependency named in IOC reporting is critical even when nuget.org no longer has it', async () => {
+  const pkg = makeNupkg({ id: 'Nice.Lib', version: '1.0.0', deps: [[j('WinUI3Icon', 'Button'), '1.0.0']] })
+  const r = await scan({ 'A.csproj': proj('<PackageReference Include="Nice.Lib" Version="1.0.0" />') }, { packages: { 'Nice.Lib@1.0.0': pkg } })
+  assert.ok(r.findings.some(f => f.id === 'IOC-MATCH' && f.severity === 'critical' && /needed by Nice\.Lib/.test(f.evidence)), ids(r.findings))
+})
+
+test('a repo whose only .NET file is nuget.config is checked but not labelled a .NET project', async () => {
+  const r = await scan({ 'nuget.config': `<configuration><packageSources><add key="x" value="${j('http', '://feed.example.invalid/')}" /></packageSources></configuration>` })
+  assert.equal(r.result.found, false)
+  assert.ok(r.findings.some(f => f.id === 'NUGET-SOURCE' && f.severity === 'high'), ids(r.findings))
+})
