@@ -91,6 +91,41 @@ async function readText(file, max = MAX_CONFIG_BYTES, report) {
 }
 async function readJson(file, max, report) { const t = await readText(file, max, report); if (t === null) return null; try { return JSON.parse(t.replace(/^\uFEFF/, '')) } catch { return undefined } }
 
+/**
+ * Every package folder under the given node_modules folders, found on disk: nested node_modules, @scope
+ * folders and packages bundled inside other packages included. Found by listing folders, never from
+ * lockfile keys, which are just text in the repo. Links (workspace packages) aren't followed: their
+ * package.json files are checked as projects. `incomplete` says what couldn't be listed.
+ */
+async function installedPackages(root, starts, maxEntries = MAX_WALK_ENTRIES) {
+  const dirs = []
+  const queue = [...starts]
+  let entries = 0
+  let incomplete = null
+  const ls = async rel => {
+    try {
+      const list = await readdir(path.join(root, rel), { withFileTypes: true })
+      entries += list.length
+      return list
+    } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') incomplete ??= `${rel} could not be listed (${e?.code || 'error'})`
+      return []
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    if (entries > maxEntries) { incomplete ??= `more than ${maxEntries} entries under node_modules`; break }
+    for (const e of await ls(queue[i])) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue // .bin, .cache: not packages
+      const rel = `${queue[i]}/${e.name}`
+      if (!e.name.startsWith('@')) { dirs.push(rel); queue.push(`${rel}/node_modules`); continue }
+      for (const sub of await ls(rel)) {
+        if (sub.isDirectory() && !sub.name.startsWith('.')) { dirs.push(`${rel}/${sub.name}`); queue.push(`${rel}/${sub.name}/node_modules`) }
+      }
+    }
+  }
+  return { dirs, incomplete }
+}
+
 /** Damerau-Levenshtein (optimal string alignment) distance, capped for speed. */
 export function editDistance(a, b, cap = 3) {
   if (Math.abs(a.length - b.length) > cap) return cap + 1
@@ -148,14 +183,23 @@ function classifyResolved(resolved) {
   return 'nonregistry'
 }
 
+/** A lockfile "version" that is really a location (a URL, a git spec, a GitHub shorthand), or null. */
+const specVersion = p => (p && typeof p.version === 'string' && /[:/]/.test(p.version) ? p.version : null)
+
 /** Count where one npm lockfile entry downloads from, and how it is pinned. */
 function tallyNpmEntry(t, name, p) {
   if (p.link || p.bundled || p.inBundle) return
-  // npm v1 lockfiles put tarball/git URLs in "version".
-  const where = typeof p.resolved === 'string' ? p.resolved : (typeof p.version === 'string' && /^[a-z+]+:/.test(p.version) ? p.version : null)
-  const kind = classifyResolved(where)
-  if (kind) note(t, kind, `${name}@${p.version ?? '?'} → ${where.slice(0, 120)}`)
-  if (kind === 'git') return // git dependencies are pinned by commit, not by an integrity hash
+  // npm takes tarball and git locations from "version" too (v1 lockfiles write them there), even when
+  // "resolved" points at the registry, so both are judged. A real version number never has ':' or '/'.
+  const wheres = [typeof p.resolved === 'string' ? p.resolved : null, specVersion(p)].filter(Boolean)
+  let git = false
+  for (const at of wheres) {
+    const kind = classifyResolved(at)
+    if (kind) note(t, kind, `${name}@${p.version ?? '?'} → ${at.slice(0, 120)}`)
+    if (kind === 'git') git = true
+  }
+  if (git) return // git dependencies are pinned by commit, not by an integrity hash
+  const where = wheres[0] ?? null
   if (where && !p.integrity) t.noIntegrity++
   else if (p.integrity && !/sha(256|384|512)-/.test(p.integrity)) t.sha1Only++
 }
@@ -656,7 +700,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     pm.kind = 'npm'
     const { deps, urlSpecs, localDirs } = await manifestFindings(root, '', pkgName, p, findings, '')
     for (const d of deps) if (!directDeps.has(d)) directDeps.set(d, pkgName)
-    rootUrlSpecs.push(...urlSpecs)
+    for (const spec of urlSpecs) rootUrlSpecs.push(spec)
     for (const d of localDirs) rootLocalDirs.add(d)
   }
   const isWorkspace = workspaceMatcher(rootPkgs.map(([, p]) => p))
@@ -734,7 +778,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   // Decided from the root's own manifest and lockfiles (not from the findings list, which caps how many
   // of each finding it keeps, and which also holds nested projects' findings).
-  const offRegistry = npmEntries.some(([, e]) => e && !e.link && offRegistryUrl(e.resolved)) || rootLock.offRegistry ||
+  const offRegistry = npmEntries.some(([, e]) => e && !e.link && (offRegistryUrl(e.resolved) || (specVersion(e) !== null && offRegistryUrl(specVersion(e))))) || rootLock.offRegistry ||
     rootUrlSpecs.some(spec => !fromGitHub(spec))
   if (configLeft.length && pkg && !skipInstall) {
     findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', file: configLeft[0], evidence: configLeft.slice(0, 4).join(', '),
@@ -820,36 +864,71 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
 
   // 6b. Every dependency install script npm would run. The script text comes from each package's own
-  //     package.json, and every package whose package.json is here (installed in the sandbox, or committed)
-  //     is read, whatever its lockfile entry says: a lockfile is just a file in the repo, and an entry
-  //     that leaves out hasInstallScript must not hide a real install script. Packages that weren't
-  //     installed (other platforms, nested projects) fall back to the lockfile's hasInstallScript flag.
-  //     Nested projects' lockfiles count too: their install scripts run when you install that project.
+  //     package.json, and every package folder on disk under node_modules is read (installed in the
+  //     sandbox, or committed), found by listing folders. A lockfile is just a file in the repo: an entry
+  //     that leaves out hasInstallScript, an old lockfile npm converts while installing, a package name a
+  //     key check would reject, or a package bundled inside another must not hide a real install script.
+  //     Lockfile entries that aren't on disk (other platforms, nested projects) fall back to the
+  //     lockfile's hasInstallScript flag. Nested projects' lockfiles count too: their install scripts run
+  //     when you install that project.
   const known = []
-  for (const [base, key, entry] of [...lockEntries.map(([k, e]) => ['', k, e]), ...nestedEntries]) {
-    if (!key || !entry || typeof entry !== 'object' || entry.link) continue
-    const flagged = entry.hasInstallScript === true
-    const name = entry.name || key.split('node_modules/').pop()
-    const fromRegistry = typeof entry.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(entry.resolved)
-    const dpkg = /^[\w@./-]+$/.test(key) && !key.includes('..') && key.split('/').includes('node_modules') ? await readJson(path.join(root, base, key, 'package.json')) : null
-    if (!flagged && !dpkg) continue
-    const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : null
-    const cmd = s ? DEP_LIFECYCLE.filter(k => typeof s[k] === 'string').map(k => `${k}: ${s[k]}`).join(' ; ') : ''
-    const gyp = !cmd && dpkg ? await readText(path.join(root, base, key, 'binding.gyp')) : null
-    if (!flagged && !cmd && gyp === null) continue // installed, and really has no install script
-    const unmarked = !flagged
-    const shown = cmd || (gyp !== null ? 'node-gyp rebuild (implicit, from binding.gyp)' : '')
-    const dangerous = DOWNLOAD_EXEC.test(cmd) || (gyp !== null && /<!@?\(/.test(gyp))
-    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && !dangerous && !unmarked) { known.push(`${name}@${entry.version}`); continue }
+  const lockByKey = new Map(lockEntries.filter(([k, e]) => k && e && typeof e === 'object').map(([k, e]) => [k, e]))
+  const scriptFinding = ({ base, name, version, cmd, gyp, entry, note }) => {
+    const shown = cmd || (gyp !== null && gyp !== undefined ? 'node-gyp rebuild (implicit, from binding.gyp)' : '')
+    const dangerous = DOWNLOAD_EXEC.test(cmd) || (typeof gyp === 'string' && /<!@?\(/.test(gyp))
+    const fromRegistry = typeof entry?.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\//.test(entry.resolved)
+    if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && entry?.hasInstallScript === true && !dangerous && !note) { known.push(`${name}@${version}`); return }
     findings.add({
       id: dangerous ? 'DEP-INSTALL-SCRIPT-DANGEROUS' : 'DEP-INSTALL-SCRIPT',
       severity: dangerous ? 'high' : 'medium',
-      evidence: `${name}@${entry.version ?? '?'} ${shown || '(script not readable: package not installed in the sandbox)'}${unmarked ? ' (not marked in the lockfile)' : ''}`.slice(0, 240),
+      evidence: `${name}@${version ?? '?'} ${shown || '(script not readable: package not installed in the sandbox)'}${note ? ` (${note})` : ''}`.slice(0, 240),
       title: `Dependency "${name}" runs a script on install${base ? ` (in ${base})` : ''}`,
       detail: dangerous
         ? 'This dependency downloads or decodes something and runs it during install. Malicious packages almost always work this way.'
         : 'Install scripts run with your user\'s full permissions. This one isn\'t on the list of well-known native packages from the npm registry; read it before installing with scripts enabled.',
     })
+  }
+  const scriptsOf = dpkg => {
+    const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : null
+    return s ? DEP_LIFECYCLE.filter(k => typeof s[k] === 'string').map(k => `${k}: ${s[k]}`).join(' ; ') : ''
+  }
+
+  const disk = await installedPackages(root, ['node_modules', ...nested.filter(n => n.workspace).map(n => `${n.rel}/node_modules`)])
+  if (disk.incomplete) {
+    findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', evidence: disk.incomplete.slice(0, 200),
+      title: 'Not every installed package could be checked for install scripts',
+      detail: 'The scanner reads the package.json of every package under node_modules to find what npm would run. Some could not be listed. Treat the result as incomplete.' })
+  }
+  const onDisk = new Set()
+  for (const rel of disk.dirs) {
+    onDisk.add(rel)
+    const label = `${rel}/package.json`
+    const dpkg = await readJson(path.join(root, label), MAX_CONFIG_BYTES, { findings, label }) // too large: reported as a gap
+    if (dpkg === null) continue // no package.json: not a package
+    const entry = lockByKey.get(rel) ?? null
+    const name = entry?.name || rel.split('node_modules/').pop()
+    if (!dpkg || typeof dpkg !== 'object') {
+      findings.add({ id: 'DEP-INSTALL-SCRIPT', severity: 'medium', file: label, evidence: name.slice(0, 120),
+        title: `Dependency "${name.slice(0, 80)}" has a package.json that is not valid JSON`,
+        detail: 'npm reads this file to decide what to run on install; the scanner couldn\'t, so its install scripts were not checked. Read it before installing with scripts enabled.' })
+      continue
+    }
+    const cmd = scriptsOf(dpkg)
+    const gyp = cmd ? null : await readText(path.join(root, rel, 'binding.gyp'), MAX_CONFIG_BYTES, { findings, label: `${rel}/binding.gyp` })
+    if (!cmd && gyp === null) continue // really has no install script
+    const note = !entry ? (lockByKey.size ? 'not in the lockfile' : null) : entry.hasInstallScript === true ? null : 'not marked in the lockfile'
+    scriptFinding({ base: '', name, version: dpkg.version ?? entry?.version, cmd, gyp, entry, note })
+  }
+  for (const [base, key, entry] of [...lockEntries.map(([k, e]) => ['', k, e]), ...nestedEntries]) {
+    if (!key || !entry || typeof entry !== 'object' || entry.link) continue
+    if (!base && onDisk.has(key)) continue // read from disk above
+    const name = entry.name || key.split('node_modules/').pop()
+    // Nested projects aren't installed here, but their node_modules may be committed.
+    const dpkg = base && /^[\w@./-]+$/.test(key) && !key.includes('..') && key.split('/').includes('node_modules') ? await readJson(path.join(root, base, key, 'package.json')) : null
+    const cmd = scriptsOf(dpkg)
+    const gyp = !cmd && dpkg ? await readText(path.join(root, base, key, 'binding.gyp')) : null
+    if (entry.hasInstallScript !== true && !cmd && gyp === null) continue
+    scriptFinding({ base, name, version: entry.version, cmd, gyp, entry, note: entry.hasInstallScript === true ? null : 'not marked in the lockfile' })
   }
   if (known.length) findings.add({ id: 'DEP-INSTALL-SCRIPT-KNOWN', severity: 'info', evidence: known.slice(0, 8).join(', '),
     title: `${known.length} well-known package(s) with install scripts`, detail: 'Packages like esbuild and sharp download prebuilt binaries on install. Expected.' })

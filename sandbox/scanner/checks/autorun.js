@@ -21,6 +21,9 @@ export const AUTORUN_LIMITS = Object.freeze({
 // listed directly, before anything else, so no amount of padding elsewhere in the repo can hide them.
 const AUTORUN_DIRS = new Set(['.vscode', '.claude', '.cursor', '.gemini', '.roo', '.devcontainer', '.husky', '.github'])
 
+/** Append without `push(...items)`: spreading a list the repo controls (100,000 folders) overflows the call stack. */
+const pushAll = (target, items) => { for (const x of items) target.push(x) }
+
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
 const FETCH_AND_RUN = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b|\b(iex|Invoke-Expression)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b|base64\s+(-d|--decode)|\batob\s*\(|\b(curl|wget)\b[^\n]{0,200}?-o\s*\S+[^\n]{0,80}?(chmod|\bsh\b|bash|node|python))/i
@@ -87,12 +90,12 @@ async function inventory(root, { maxEntries }) {
     const fold = foldPath(dir)
     if (!AUTORUN_DIRS.has(fold)) { queue.push(dir); continue }
     for (const sub of await list(dir)) {
-      if (fold === '.devcontainer') queue.push(...await list(sub)) // .devcontainer/<name>/devcontainer.json
+      if (fold === '.devcontainer') pushAll(queue, await list(sub)) // .devcontainer/<name>/devcontainer.json
       else queue.push(sub)
     }
   }
   let i = 0
-  for (; i < queue.length && entries <= maxEntries; i++) queue.push(...await list(queue[i]))
+  for (; i < queue.length && entries <= maxEntries; i++) pushAll(queue, await list(queue[i]))
   if (entries > maxEntries) gaps.push({ kind: 'budget', unlisted: queue.length - i })
   return { files, gaps }
 }
@@ -308,7 +311,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     }
   }
   const mcpFiles = []
-  for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json']) mcpFiles.push(...await readAll(rel))
+  for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json']) pushAll(mcpFiles, await readAll(rel))
   for (const f of mcpFiles) {
     try {
       const conf = parseJsonc(f.text)
@@ -342,8 +345,8 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   //    folder (agents read the ones nearest the files they work on), plus the root-only ones. Last, so
   //    a repo stuffed with instruction files can't use up the read budget before the checks above.
   const instructionFiles = []
-  for (const rel of ['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules']) instructionFiles.push(...await readAll(rel))
-  instructionFiles.push(...await readEach(matching(NESTED_INSTRUCTIONS)))
+  for (const rel of ['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules']) pushAll(instructionFiles, await readAll(rel))
+  pushAll(instructionFiles, await readEach(matching(NESTED_INSTRUCTIONS)))
   for (const f of instructionFiles) {
     if (FETCH_AND_RUN.test(f.text)) {
       findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: f.rel,

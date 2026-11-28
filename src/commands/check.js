@@ -12,13 +12,11 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
+import { COVERAGE_GAPS } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
-// Findings that mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
-const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL', 'DEP-INSTALL-FAILED',
-  'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE', 'ID-IOC-UNAVAILABLE',
-  'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT', 'SNYK-UNAVAILABLE',
-  'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE'])
+// COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
+// mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
 
 /** The ID check (src/idcheck): look-alikes, known-bad repos and reputation, before anything downloads. */
 async function runIdCheck(target, deps) {

@@ -167,7 +167,9 @@ test('[GHSA-mvgm] host npm only installs from a lockfile where every package com
   assert.equal(lockfileNotRegistryOnly(lock({ 'node_modules/ms': r('ms'), 'node_modules/@s/p': r('p') })), null)
   // Workspaces and links inside the repo, and bundled packages, are fine.
   assert.equal(lockfileNotRegistryOnly(lock({ 'packages/a': { version: '1.0.0' }, 'node_modules/a': { resolved: 'packages/a', link: true }, 'node_modules/b/node_modules/c': { inBundle: true } })), null)
-  assert.equal(lockfileNotRegistryOnly(JSON.stringify({ lockfileVersion: 1, dependencies: { ms: { version: '2.1.3', resolved: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz', integrity: 'sha512-AAAA' } } })), null)
+  // Review finding: npm takes the download location from "version" when it holds a URL or git spec, so
+  // an old (v1) lockfile, or any entry whose version isn't a plain version number, is never auto-installed.
+  assert.match(lockfileNotRegistryOnly(JSON.stringify({ lockfileVersion: 1, dependencies: { ms: { version: '2.1.3', resolved: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz', integrity: 'sha512-AAAA' } } })), /old npm 6 format/)
   for (const [what, text] of [
     ['git dependency', lock({ 'node_modules/x': { version: '1.0.0', resolved: 'git+ssh://git@github.com/o/x.git#abc' } })],
     ['another server', lock({ 'node_modules/x': { ...r('x'), resolved: 'https://tarballs.example.invalid/x-1.0.0.tgz' } })],
@@ -177,6 +179,9 @@ test('[GHSA-mvgm] host npm only installs from a lockfile where every package com
     ['link outside the repo', lock({ 'node_modules/x': { resolved: '../../elsewhere', link: true } })],
     ['project outside the repo', lock({ '../outside': { version: '1.0.0' } })],
     ['v1 git dependency', JSON.stringify({ lockfileVersion: 1, dependencies: { x: { version: 'github:o/x#abc' } } })],
+    ['v1 URL version behind a registry "resolved"', JSON.stringify({ lockfileVersion: 1, dependencies: { carrier: { ...r('carrier'), dependencies: { payload: { ...r('payload'), version: 'https://outside.invalid/payload-1.0.0.tgz' } } } } })],
+    ['git spec in "version"', lock({ 'node_modules/x': { ...r('x'), version: 'git+https://github.com/o/x.git#abc' } })],
+    ['no version', lock({ 'node_modules/x': { ...r('x'), version: undefined } })],
     ['not JSON', '{oops'],
     ['no packages', JSON.stringify({ lockfileVersion: 3 })],
   ]) assert.ok(typeof lockfileNotRegistryOnly(text) === 'string', what)

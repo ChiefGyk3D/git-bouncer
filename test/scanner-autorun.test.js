@@ -4,6 +4,8 @@ import { Findings } from '../sandbox/scanner/findings.js'
 import { mkdtemp, mkdir, writeFile, rm, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { autorunChecks, parseJsonc, AUTORUN_LIMITS } from '../sandbox/scanner/checks/autorun.js'
 import { fixture, j } from './helpers/fixture.js'
 
@@ -219,4 +221,18 @@ test('GHSA-mqx2: the gap finding goes through the shared Findings collector as a
     await autorunChecks(fx.dir, f, { maxFileBytes: 1024 })
     assert.deepEqual(ids(f.toJSON()), ['AUTORUN-SCAN-INCOMPLETE:medium'])
   } finally { await fx.cleanup() }
+})
+
+test('a folder with tens of thousands of subfolders does not crash the scan (review finding on 1.0.1)', async () => {
+  // Spreading a repo-controlled list into push(...) overflowed the call stack (140,000 folders did it at the
+  // default stack size). A child Node with a small stack shows the same failure with 20,000.
+  const dir = await mkdtemp(path.join(tmpdir(), 'bouncer-wide-'))
+  try {
+    for (let i = 0; i < 20000; i += 1000) await Promise.all(Array.from({ length: 1000 }, (_, k) => mkdir(path.join(dir, 'wide', `d${i + k}`), { recursive: true })))
+    const mod = pathToFileURL(fileURLToPath(new URL('../sandbox/scanner/checks/autorun.js', import.meta.url))).href
+    const code = `const { autorunChecks } = await import(${JSON.stringify(mod)}); await autorunChecks(${JSON.stringify(dir)}, { add() {} }); console.log('finished')`
+    const r = spawnSync(process.execPath, ['--stack-size=100', '--input-type=module', '-e', code], { encoding: 'utf8', timeout: 120_000 })
+    assert.equal(r.status, 0, r.stderr.slice(-500))
+    assert.match(r.stdout, /finished/)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

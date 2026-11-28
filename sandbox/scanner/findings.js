@@ -11,6 +11,13 @@
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
 
+// Findings that mean "a check didn't run to the end". The host makes the result INCOMPLETE when any of
+// these is present (src/commands/check.js imports this list), so the report caps below never drop one.
+export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
+  'DEP-INSTALL-FAILED', 'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE',
+  'ID-IOC-UNAVAILABLE', 'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT',
+  'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE'])
+
 const LIMITS = { title: 200, detail: 1500, evidence: 240, file: 400 }
 const MAX_FINDINGS = 400
 const MAX_PER_RULE = 25
@@ -47,7 +54,10 @@ export class Findings {
       evidence: clip(f.evidence, LIMITS.evidence),
     }
     const kept = this.perRule.get(f.id) || []
-    if (kept.length < MAX_PER_RULE && this.items.length < MAX_FINDINGS) {
+    // The first finding of each coverage-gap rule is always kept, even past the total cap: a flood of
+    // other findings must not turn an incomplete scan into a mere warning. (At most one per gap rule.)
+    const firstGap = COVERAGE_GAPS.has(f.id) && kept.length === 0
+    if (kept.length < MAX_PER_RULE && (this.items.length < MAX_FINDINGS || firstGap)) {
       kept.push(item)
       this.perRule.set(f.id, kept)
       this.items.push(item)
@@ -58,6 +68,7 @@ export class Findings {
     const pool = kept.length >= MAX_PER_RULE ? kept : this.items
     let weakest = -1
     for (let i = 0; i < pool.length; i++) {
+      if (pool !== kept && COVERAGE_GAPS.has(pool[i].id)) continue // never evict another rule's gap finding
       if (weakest === -1 || rank(pool[i].severity) > rank(pool[weakest].severity)) weakest = i
     }
     let droppedItem = item

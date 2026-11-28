@@ -101,8 +101,11 @@ export function lockfileNotRegistryOnly(text) {
   let lock
   try { lock = JSON.parse(text) } catch { return 'its lockfile is not valid JSON' }
   if (!lock || typeof lock !== 'object' || Array.isArray(lock)) return 'its lockfile has an unexpected format'
+  // npm also takes a download location from "version" when it holds a URL or git spec instead of a
+  // version number, so a registry "resolved" alone proves nothing: the version must be a plain one too.
   const fromRegistry = p => typeof p.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) &&
-    typeof p.integrity === 'string' && /^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)
+    typeof p.integrity === 'string' && /^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity) &&
+    typeof p.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(p.version)
   // A relative path that stays inside the repo (workspace folders, links to them).
   const inside = r => typeof r === 'string' && r !== '' && !/^([A-Za-z]:|[\\/])/.test(r) && !/^\.\.(\/|$)/.test(path.posix.normalize(r.replace(/\\/g, '/')))
   const label = k => String(k).slice(0, 80)
@@ -123,19 +126,9 @@ export function lockfileNotRegistryOnly(text) {
     }
     return null
   }
-  if (lock.dependencies && typeof lock.dependencies === 'object') { // lockfileVersion 1
-    const stack = [lock.dependencies]
-    let n = 0
-    while (stack.length) {
-      for (const [name, p] of Object.entries(stack.pop())) {
-        if (++n > 500_000) return 'its lockfile is too large to check'
-        if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(name)})`
-        if (!p.bundled && !fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(name)})`
-        if (p.dependencies && typeof p.dependencies === 'object') stack.push(p.dependencies)
-      }
-    }
-    return null
-  }
+  // lockfileVersion 1 (npm 6) has no "packages" section. npm 7 and later convert it while installing,
+  // reading locations from fields this check can't vouch for, so it is never installed automatically.
+  if (lock.dependencies && typeof lock.dependencies === 'object') return 'its lockfile is in the old npm 6 format (lockfileVersion 1)'
   return 'its lockfile lists no packages'
 }
 
