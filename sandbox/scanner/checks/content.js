@@ -94,7 +94,7 @@ function executableKind(buf, ext) {
 const isLfsPointer = text => text.startsWith('version https://git-lfs.github.com/spec/v1')
 
 /** Decode bytes as text: UTF-16 when there's a BOM (MSBuild and PowerShell files often are), else UTF-8. */
-function decode(buf) {
+export function decode(buf) {
   if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2))
   if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2))
   return buf.toString('utf8')
@@ -395,7 +395,7 @@ function patternChecks(rel, text, ext, base, kind, findings) {
       id: 'MSBUILD-EXEC', severity: dl || localBinary ? 'high' : 'medium', file: rel,
       evidence: (text.match(/<\s*(Exec|UsingTask)\b[^>]{0,160}/i) || [''])[0],
       title: localBinary ? 'Build file runs a committed program on every build' : 'Build file runs commands or loads custom tasks',
-      detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`. The fake .NET take-home repos ran a DLL after every build this way.',
+      detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`, and in the design-time builds Visual Studio, Rider and VS Code\'s C# Dev Kit run as soon as the project is opened. The fake .NET take-home repos ran a DLL after every build this way.',
     })
   }
   if (base === 'directory.build.rsp' || ext === 'rsp') {
@@ -595,7 +595,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
         detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
     }
     if (MSBUILD_EXT.has(ext) || base === 'packages.config' || base.endsWith('.csproj.user')) {
-      for (const m of text.matchAll(/<\s*(?:PackageReference|package)\b[^>]{0,400}?(?:Include|id)\s*=\s*"([^"]{1,200})"/gi)) {
+      // Every kind of NuGet reference: PackageVersion (central package management), GlobalPackageReference,
+      // PackageDownload, Update= as well as Include=. (.NET support, 1.1.0.)
+      for (const m of text.matchAll(/<\s*(?:PackageReference|PackageVersion|GlobalPackageReference|PackageDownload|package)\b[^>]{0,400}?(?:Include|Update|id)\s*=\s*"([^"]{1,200})"/gi)) {
         const c = ioc.nuget.get(m[1].toLowerCase())
         if (c) findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(text, m.index), evidence: `NuGet package: ${m[1]}`,
           title: `References a known-malicious NuGet package (${c.campaign})`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })

@@ -684,7 +684,7 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where) {
  * All dependency checks. Mutates nothing outside `root`.
  * @returns {Promise<{kind: string, lockfile: string|null, generatedLockfile: boolean, installed: boolean, osv: object}>}
  */
-export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', npmBin = 'npm', skipInstall = false, dryRun = false, registryFetch = globalThis.fetch } = {}) {
+export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner', osvConfig = '/opt/bouncer/osv-scanner.toml', npmBin = 'npm', skipInstall = false, dryRun = false, registryFetch = globalThis.fetch, extraLockfiles = [] } = {}) {
   const ioc = iocIndex()
   const pm = { kind: 'none', lockfile: null, generatedLockfile: false, analysisLockfile: false, installed: false, osv: null }
 
@@ -1180,6 +1180,9 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   // The npm-resolved analysis tree is only useful to OSV when the project's own lockfile can't be read.
   if (pm.analysisLockfile && pm.kind !== 'bun') lockfiles = lockfiles.filter(l => l !== 'package-lock.json')
+  // .NET (1.1.0): the NuGet packages dotnet.js resolved, as a lockfile outside the repo. First, so the
+  // lockfile cap never drops it.
+  lockfiles = [...extraLockfiles, ...lockfiles]
   for (const l of lockfiles.filter(f => /requirements[\w.-]*\.txt$/.test(f))) {
     const text = await readText(path.join(root, l), MAX_CONFIG_BYTES, { findings, label: l })
     const m = text && text.match(/^[ \t]*(-i|--index-url|--extra-index-url|--trusted-host|-f|--find-links)\b[ \t]*=?[ \t]*(\S*)/m)
