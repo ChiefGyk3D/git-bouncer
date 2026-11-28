@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Findings } from '../sandbox/scanner/findings.js'
 import { contentChecks } from '../sandbox/scanner/checks/content.js'
+import { chmod } from 'node:fs/promises'
+import path from 'node:path'
 import { fixture, j } from './helpers/fixture.js'
 
 async function scan(files) {
@@ -165,4 +167,38 @@ test('invisible characters are found by Unicode property (line separator, graphe
   const r = await scan({ 'src/a.js': 'const a = 1\u2028const b = "x\u034Fy"\n', 'src/bom.js': '\uFEFFexport const ok = true\n' })
   assert.ok(r.some(f => f.id === 'UNICODE-INVISIBLE' && f.file === 'src/a.js'), ids(r))
   assert.ok(!r.some(f => f.file === 'src/bom.js'), ids(r))
+})
+
+// ---- Same class as GHSA-mqx2-c936-684c: the content walker never skips anything silently ----------
+const noPerms = process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)
+
+test('a folder or file the walker cannot read is a coverage gap (SCAN-UNREADABLE)', { skip: noPerms && 'needs POSIX permissions and a non-root user' }, async () => {
+  const fx = await fixture({ 'src/index.js': 'export {}\n', 'locked/payload.js': 'export {}\n', 'secret.js': 'export {}\n' })
+  try {
+    await chmod(path.join(fx.dir, 'locked'), 0o000)
+    await chmod(path.join(fx.dir, 'secret.js'), 0o000)
+    const f = new Findings()
+    await contentChecks(fx.dir, f)
+    const gaps = f.toJSON().filter(x => x.id === 'SCAN-UNREADABLE')
+    assert.equal(gaps.length, 1, ids(f.toJSON()))
+    assert.equal(gaps[0].severity, 'medium')
+    assert.match(gaps[0].evidence, /locked\//)
+    assert.match(gaps[0].evidence, /secret\.js/)
+  } finally {
+    await chmod(path.join(fx.dir, 'locked'), 0o755).catch(() => {})
+    await fx.cleanup()
+  }
+})
+
+test('when the listing limit is hit, what was listed is still scanned and the scan is marked truncated', async () => {
+  const files = { 'next.config.js': `export default {}${' '.repeat(400)}${j('requ', "ire('./x')")}\n` }
+  for (let i = 0; i < 30; i++) files[`data/f${i}.txt`] = `row ${i}\n`
+  const fx = await fixture(files)
+  try {
+    const f = new Findings()
+    await contentChecks(fx.dir, f, { maxEntries: 10 })
+    const r = f.toJSON()
+    assert.ok(has(r, 'SCAN-TRUNCATED', 'medium'), ids(r))
+    assert.ok(has(r, 'HIDDEN-WHITESPACE-PAYLOAD', 'high'), ids(r))
+  } finally { await fx.cleanup() }
 })

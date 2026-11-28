@@ -43,9 +43,21 @@ test('a clean ID check and a clean pat-down let the repo in', async () => {
   assert.equal(r.code, EXIT.PASS)
 })
 
-function frame(nonce) {
+// GHSA-mqx2-c936-684c: a scanner that couldn't look everywhere must never produce a pass.
+for (const id of ['AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE']) {
+  test(`a pat-down that reports ${id} is incomplete, not a pass`, async () => {
+    const idCheck = async () => ({ findings: [], facts: {}, complete: true })
+    const gap = { id, severity: 'medium', title: 'some files were not checked' }
+    const runtime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce, [gap]), session: { name: 'x' } }) }
+    const r = await run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck, runtime })
+    assert.equal(JSON.parse(r.out.trim()).verdict, 'incomplete')
+    assert.equal(r.code, EXIT.ERROR)
+  })
+}
+
+function frame(nonce, findings = []) {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
-    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings: [] }
+    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings }
   return `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify(report)}\n-----END BOUNCER REPORT ${nonce}-----\n`
 }
 

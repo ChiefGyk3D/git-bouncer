@@ -424,18 +424,26 @@ function binaryChecks(rel, buf, ext, findings) {
   return true
 }
 
-/** List files, highest-risk first: auto-run and config locations, then code, then everything else. */
-async function listFiles(root, findings) {
+/**
+ * List files, highest-risk first: auto-run and config locations, then code, then everything else.
+ * The order holds even when the listing stops at `maxEntries`, and every folder that can't be listed
+ * is added to `unreadable` (a coverage gap, never a silent skip).
+ */
+async function listFiles(root, findings, maxEntries, unreadable) {
   const out = []
   const queue = ['']
   let entries = 0
   let nmReported = 0
-  while (queue.length) {
+  let overflow = false
+  walk: while (queue.length) {
     const relDir = queue.pop()
     let list
-    try { list = await readdir(path.join(root, relDir), { withFileTypes: true }) } catch { continue }
+    try { list = await readdir(path.join(root, relDir), { withFileTypes: true }) } catch (e) {
+      unreadable.push(`${relDir || '.'}/ (${e?.code || 'error'})`)
+      continue
+    }
     for (const ent of list) {
-      if (++entries > MAX_ENTRIES) return { files: out, overflow: true }
+      if (++entries > maxEntries) { overflow = true; break walk }
       const rel = relDir ? `${relDir}/${ent.name}` : ent.name
       if (ent.isDirectory()) {
         if (ent.name === '.git' && relDir === '') continue
@@ -459,29 +467,32 @@ async function listFiles(root, findings) {
     return 2
   }
   out.sort((a, b) => rank(a) - rank(b))
-  return { files: out, overflow: false }
+  return { files: out, overflow }
 }
 
 /**
  * Walk the repo and run every content check.
+ * @param {{maxEntries?: number}} [opts]  a smaller listing limit, for tests
  * @returns {{files:number, bytes:number, scanned:number, skippedLarge:number, duplicates:number, truncated:boolean}}
  */
-export async function contentChecks(root, findings) {
+export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES } = {}) {
   const stats = { files: 0, bytes: 0, scanned: 0, skippedLarge: 0, duplicates: 0, truncated: false }
   const ioc = iocIndex()
   const seen = new Set()
   let lfs = 0
-  const { files, overflow } = await listFiles(root, findings)
+  const unreadable = []
+  const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
 
   for (const rel of files) {
     const abs = path.join(root, rel)
     // Open first, then stat the open handle: no gap between checking a file and reading it, and
-    // O_NOFOLLOW refuses symlinks outright (there shouldn't be any: links are checked out as files).
-    const fh = await open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null)
+    // O_NOFOLLOW refuses symlinks outright (there shouldn't be any: links are checked out as files,
+    // and the listing above only includes regular files). A file that can't be opened is a gap.
+    const fh = await open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(e => { unreadable.push(`${rel} (${e?.code || 'error'})`); return null })
     if (!fh) continue
     const st = await fh.stat().catch(() => null)
-    if (!st || !st.isFile()) { await fh.close(); continue }
+    if (!st || !st.isFile()) { unreadable.push(`${rel} (not a regular file)`); await fh.close(); continue }
     stats.files++
     const name = path.posix.basename(rel)
     // Classified by the folded name: "next.config.j<U+017F>" is next.config.js to Node on macOS.
@@ -574,7 +585,13 @@ export async function contentChecks(root, findings) {
   }
   if (stats.truncated) {
     findings.add({ id: 'SCAN-TRUNCATED', severity: 'medium', title: 'Repository too large to scan completely',
-      detail: `Scanning stopped after ${MAX_FILES} distinct files or ${MAX_TOTAL_BYTES / 1024 / 1024} MiB. Auto-run locations, config files and code were scanned first; the rest may not have been.` })
+      detail: `Scanning stopped after ${MAX_FILES} distinct files, ${MAX_TOTAL_BYTES / 1024 / 1024} MiB or ${maxEntries} listed files and folders. Auto-run locations, config files and code were scanned first; the rest may not have been.` })
+  }
+  if (unreadable.length) {
+    findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', file: unreadable[0].replace(/ \([^)]*\)$/, ''),
+      evidence: unreadable.slice(0, 5).join(', ') + (unreadable.length > 5 ? ` (+${unreadable.length - 5} more)` : ''),
+      title: `${unreadable.length} file(s) or folder(s) could not be read`,
+      detail: 'They were not scanned. In a fresh checkout every file should be readable, so this is unusual. Treat the result as incomplete.' })
   }
   if (stats.skippedLarge) {
     findings.add({ id: 'SCAN-LARGE-FILES', severity: 'info', title: `${stats.skippedLarge} data file(s) larger than 2 MiB were only partly scanned`,

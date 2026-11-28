@@ -43,10 +43,11 @@ The **ID check** (look-alike owners, account age and more) runs on your machine 
 | `AUTORUN-AGENT-HOOKS` | medium / high | `.claude/settings.json` (or `settings.local.json`) defines hooks, a status line or helper commands, or `.cursor/hooks.json` defines Cursor hooks: shell commands an AI agent runs automatically. High if they download and execute. |
 | `AUTORUN-AGENT-ENV` | medium / high | `.claude/settings.json` (or `settings.local.json`) sets `env` variables that make every command the agent starts load extra code or pick a different program (`NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_*`, `PYTHONSTARTUP`, `BASH_ENV`, `PATH`, ...) or send traffic elsewhere (proxies, `ANTHROPIC_BASE_URL`). High when a value points at a file or folder in the repo (`--require ./x.js`, `PATH=.:$PATH`). |
 | `AUTORUN-AGENT-MCP` | medium / high | MCP server configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`) that launch local programs. |
-| `AUTORUN-AGENT-INSTRUCTIONS` | medium | `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` (in any folder, up to five deep) or `.cursorrules`, `.github/copilot-instructions.md`, `.windsurfrules` tells the agent to download and run something. |
+| `AUTORUN-AGENT-INSTRUCTIONS` | medium | `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` (in any folder, at any depth, including a committed `node_modules`) or `.cursorrules`, `.github/copilot-instructions.md`, `.windsurfrules` tells the agent to download and run something. |
 | `AUTORUN-VSCODE-SETTINGS` | medium | Workspace settings choose which programs the editor runs (`typescript.tsdk`, interpreter paths, terminal profiles). |
 | `AUTORUN-DEVCONTAINER` | low / medium | Dev container lifecycle commands (run inside the container or Codespace). |
 | `AUTORUN-CONFIG-UNPARSABLE` | medium | An editor or agent config couldn't be parsed strictly. Editors are lenient, so it was checked with text matching too. |
+| `AUTORUN-SCAN-INCOMPLETE` | medium | One of the checks above couldn't look at everything: a folder couldn't be listed, an auto-run file couldn't be read or is over 16 MiB, the files to read added up to more than 256 MiB, or the repo has more than 400,000 files and folders. Every matching file is checked otherwise: no workspace, dev container, hook or instruction file is skipped for being one too many, and the repo root and the folders editors and agents read (`.vscode`, `.devcontainer`, `.claude`, `.cursor`, `.gemini`, `.roo`, `.husky`, `.github`) are always listed in full first, so padding the repo with files can't push them out. A coverage gap: the result is incomplete. |
 | `CONFIG-EXEC` | medium / high | A build or dev config (`next.config.js`, `vite.config.ts`, `eslint.config.js`, …) spawns processes, uses the network, or reads home-directory secrets. High when it does two of those. |
 
 ## Hidden code and hidden text
@@ -120,7 +121,8 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 
 | ID | Severity | What it means |
 |---|---|---|
-| `SCAN-TRUNCATED` | medium | The repo was too big to scan completely (60,000 files or 400 MiB). |
+| `SCAN-TRUNCATED` | medium | The repo was too big to scan completely (60,000 distinct files, 400 MiB, or 400,000 listed files and folders). Auto-run locations, config files and code are scanned first. A coverage gap: the result is incomplete. |
+| `SCAN-UNREADABLE` | medium | Files or folders that couldn't be read, so they weren't scanned. In a fresh checkout everything should be readable. A coverage gap: the result is incomplete. |
 | `SCAN-LARGE-CODE-FILE` | medium | A code or build-config file is over 16 MiB (or `package.json`, a lockfile, `.npmrc` and similar are over the size the dependency checks read), so only part of it was checked. Padding a file past a scanner's limit is a known way to hide a payload. A coverage gap: the result is incomplete. |
 | `SCAN-LARGE-FILES` | info | Data files over 2 MiB had only their first 2 MiB checked. Code and config files are read up to 16 MiB. |
 | `SCAN-FINDINGS-TRUNCATED` | info | More findings existed than the report lists (25 per rule, 400 total). The verdict already counts the listed ones. |

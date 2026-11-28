@@ -52,6 +52,7 @@ npm/yarn/pnpm lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepar
 - Dev containers: `initializeCommand` runs **on your host** → FAIL. Mounting `~/.ssh`, cloud credentials or the Docker socket → FAIL. In-container lifecycle commands → listed.
 - AI coding agents: committed `.claude/settings.json` hooks, MCP server configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) that launch local commands → WARN (FAIL with download-and-execute), plus download-and-run instructions in `AGENTS.md`/`CLAUDE.md`.
 - Build/dev config files (`next.config.js`, `vite.config.ts`, `tailwind.config.js`, `eslint` configs, …) that spawn processes, open network connections or read home-directory secrets → WARN, or FAIL when combined.
+- **No limit hides an auto-run file.** The repo root and the folders editors and agents read (`.vscode`, `.devcontainer`, `.claude`, `.cursor`, `.gemini`, `.roo`, `.husky`, `.github`) are listed in full before anything else, and every matching file is checked, not the first N. Instruction files are found at any depth. Anything that still can't be checked (an unreadable file or folder, a file over 16 MiB, more than 400,000 files and folders) is reported as a coverage gap, so the result is INCOMPLETE, never a pass. (Fixed in 1.0.1: GHSA-mqx2-c936-684c.)
 
 ### T3. Hidden code
 - Code pushed hundreds of columns right (PolinRider's trick) → FAIL.
@@ -102,7 +103,7 @@ An attacker could swap the repo between the scan and your install.
 - **Codespaces fallback (planned, #8 / PR #23, not in 1.0.0):** the Codespace will be created from *git-bouncer's own* repo with a pinned devcontainer that has no lifecycle commands, never from the suspect repo (whose `devcontainer.json` could run code at creation). `GITHUB_TOKEN`, `GH_TOKEN` and the git credential helper are removed before the suspect repo is cloned. The Codespace is deleted afterwards.
 
 ### T10. Resource abuse in the sandbox
-A repo can try to fill the disk or fork-bomb: pids, memory and CPU are capped, the work area is a size-limited tmpfs, and every step has a timeout.
+A repo can try to fill the disk or fork-bomb: pids, memory and CPU are capped, the work area is a size-limited tmpfs, and every step has a timeout. The scanner's own limits (file counts, sizes, total bytes) can't be used to hide anything either: whenever one is reached, the report says so with a coverage-gap finding, and the verdict is INCOMPLETE.
 
 ## Trusting git-bouncer itself
 

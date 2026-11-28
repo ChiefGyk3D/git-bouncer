@@ -5,9 +5,21 @@
 // and a spelling with a Unicode look-alike letter ARE `.vscode/tasks.json` as far as the editor is
 // concerned. When several spellings exist, every one is checked and the worst result is kept.
 
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { open, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
+
+// Limits. None of them can make a check silently disappear: hitting one is reported as
+// AUTORUN-SCAN-INCOMPLETE, a coverage gap, so the verdict is "incomplete", never a pass.
+export const AUTORUN_LIMITS = Object.freeze({
+  maxEntries: 400_000, // files and folders listed in total (the content scanner's limit too)
+  maxFileBytes: 16 * 1024 * 1024, // one config, hook or instruction file
+  maxReadBytes: 256 * 1024 * 1024, // everything this check reads
+})
+
+// Folders at the repo root where editors, agents and hook managers look for configuration. They are
+// listed directly, before anything else, so no amount of padding elsewhere in the repo can hide them.
+const AUTORUN_DIRS = new Set(['.vscode', '.claude', '.cursor', '.gemini', '.roo', '.devcontainer', '.husky', '.github'])
 
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
@@ -38,31 +50,74 @@ export function parseJsonc(text) {
 const unescapeJson = t => t.replace(/^\uFEFF/, '').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
 
 /**
- * Every file a few folders deep, with its folded path. Breadth-first, so the shallow auto-run locations
- * are always listed before the cap is reached, however big the rest of the repo is.
- * @returns {Promise<{rel: string, fold: string}[]>}
+ * Every file in the repo, with its folded path, and a record of anything that could not be listed.
+ *
+ * 1. Fixed locations first: the whole root folder, then every root folder whose folded name is an
+ *    auto-run folder (and, for .devcontainer, the named configs one level down). These are always
+ *    listed in full, whatever else the repo contains.
+ * 2. Then everything else, breadth-first and with no depth limit, for agent instruction files, which
+ *    agents read from any folder. Only `.git` is skipped (git never checks out a path component named
+ *    .git); a committed node_modules is walked like any other folder.
+ *
+ * Going over `maxEntries` stops step 2 and is recorded as a gap, as is any folder that can't be listed.
+ * @returns {Promise<{files: {rel: string, fold: string}[], gaps: object[]}>}
  */
-async function fileIndex(root, maxDepth = 5, cap = 50000) {
-  const out = []
-  let level = ['']
-  for (let depth = 0; level.length && depth <= maxDepth; depth++) {
-    const next = []
-    for (const rel of level) {
-      let entries
-      try { entries = await readdir(path.join(root, rel), { withFileTypes: true }) } catch { continue }
-      for (const e of entries) {
-        const r = rel ? `${rel}/${e.name}` : e.name
-        if (e.isDirectory()) {
-          if (e.name !== '.git' && foldPath(e.name) !== 'node_modules') next.push(r)
-        } else if (e.isFile()) {
-          out.push({ rel: r, fold: foldPath(r) })
-          if (out.length >= cap) return out
-        }
-      }
+async function inventory(root, { maxEntries }) {
+  const files = []
+  const gaps = []
+  let entries = 0
+  /** List one folder: record its files, return its subfolders. */
+  const list = async rel => {
+    let ents
+    try { ents = await readdir(path.join(root, rel), { withFileTypes: true }) } catch (e) {
+      gaps.push({ kind: 'folder', file: rel || '.', why: e?.code || 'error' })
+      return []
     }
-    level = next
+    entries += ents.length
+    const dirs = []
+    for (const e of ents) {
+      const r = rel ? `${rel}/${e.name}` : e.name
+      if (e.isDirectory()) { if (e.name !== '.git') dirs.push(r) } else if (e.isFile()) files.push({ rel: r, fold: foldPath(r) })
+    }
+    return dirs
   }
-  return out
+
+  const queue = []
+  for (const dir of await list('')) {
+    const fold = foldPath(dir)
+    if (!AUTORUN_DIRS.has(fold)) { queue.push(dir); continue }
+    for (const sub of await list(dir)) {
+      if (fold === '.devcontainer') queue.push(...await list(sub)) // .devcontainer/<name>/devcontainer.json
+      else queue.push(sub)
+    }
+  }
+  let i = 0
+  for (; i < queue.length && entries <= maxEntries; i++) queue.push(...await list(queue[i]))
+  if (entries > maxEntries) gaps.push({ kind: 'budget', unlisted: queue.length - i })
+  return { files, gaps }
+}
+
+/** One AUTORUN-SCAN-INCOMPLETE finding per kind of gap, so nothing that was skipped goes unmentioned. */
+function reportGaps(findings, gaps, limits) {
+  const by = kind => gaps.filter(g => g.kind === kind)
+  const list = gs => gs.slice(0, 5).map(g => (g.why ? `${g.file} (${g.why})` : g.file)).join(', ') + (gs.length > 5 ? ` (+${gs.length - 5} more)` : '')
+  const add = (gs, title, detail) => {
+    if (gs.length) findings.add({ id: 'AUTORUN-SCAN-INCOMPLETE', severity: 'medium', file: gs[0].file, evidence: list(gs), title, detail })
+  }
+  const budget = by('budget')
+  if (budget.length) {
+    findings.add({ id: 'AUTORUN-SCAN-INCOMPLETE', severity: 'medium', evidence: `${budget[0].unlisted} folder(s) not listed`,
+      title: `Stopped looking for auto-run files after ${limits.maxEntries.toLocaleString('en-US')} files and folders`,
+      detail: 'The repo root and the folders editors and agents read automatically (.vscode, .devcontainer, .claude, .cursor, .husky, ...) were checked in full, but agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md) elsewhere in the repo may not have been. Padding a repo with files is a known way to push things past a scanner. Treat the result as incomplete.' })
+  }
+  add(by('folder'), 'Some folders could not be listed while looking for auto-run files',
+    'Files in these folders were not checked for auto-run configuration. Treat the result as incomplete.')
+  add(by('unreadable'), 'Some auto-run files could not be read',
+    'Editors, AI agents or git hooks act on these files, and they could not be read, so they were not checked. Treat the result as incomplete.')
+  add(by('large'), `Some auto-run files are larger than ${limits.maxFileBytes / 1024 / 1024} MiB and were not checked`,
+    'Editors, agents and hook managers would still read these files. Padding a file past a scanner\'s limit is a known way to hide what it does. Treat the result as incomplete.')
+  add(by('read-budget'), 'Too many auto-run files to read them all',
+    `This check reads at most ${limits.maxReadBytes / 1024 / 1024} MiB in total, and these files were left over. Treat the result as incomplete.`)
 }
 
 const cmdText = v => (Array.isArray(v) ? v.map(cmdText).join(' ') : typeof v === 'object' && v ? Object.values(v).map(cmdText).join(' ; ') : String(v ?? ''))
@@ -79,18 +134,44 @@ const AGENT_ENV_RISK = /^(NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|ELECTRON_RU
 // Agent instruction files that are read from any folder (agents pick up the nearest one).
 const NESTED_INSTRUCTIONS = /(^|\/)(agents|claude|claude\.local|gemini)\.md$/
 
-export async function autorunChecks(root, findings) {
-  const index = await fileIndex(root)
+/**
+ * @param {string} root
+ * @param {object} findings
+ * @param {Partial<typeof AUTORUN_LIMITS>} [limitsIn]  smaller limits, for tests
+ */
+export async function autorunChecks(root, findings, limitsIn = {}) {
+  const limits = { ...AUTORUN_LIMITS, ...limitsIn }
+  const { files: index, gaps } = await inventory(root, limits)
   const byFold = new Map()
   for (const f of index) {
     if (!byFold.has(f.fold)) byFold.set(f.fold, [])
     byFold.get(f.fold).push(f.rel)
   }
+  let readBytes = 0
+  /** Read one file through a single handle, so the size check and the read can't diverge. Anything not read is a gap. */
   const read = async rel => {
-    try { return { rel, text: await readFile(path.join(root, rel), 'utf8') } } catch { return null }
+    let fh
+    try {
+      fh = await open(path.join(root, rel), 'r')
+      const st = await fh.stat()
+      if (!st.isFile()) { gaps.push({ kind: 'unreadable', file: rel, why: 'not a regular file' }); return null }
+      if (st.size > limits.maxFileBytes) { gaps.push({ kind: 'large', file: rel, why: `${(st.size / 1024 / 1024).toFixed(1)} MiB` }); return null }
+      if (readBytes + st.size > limits.maxReadBytes) { gaps.push({ kind: 'read-budget', file: rel }); return null }
+      readBytes += st.size
+      return { rel, text: await fh.readFile('utf8') }
+    } catch (e) {
+      gaps.push({ kind: 'unreadable', file: rel, why: e?.code || 'error' })
+      return null
+    } finally { await fh?.close().catch(() => {}) }
+  }
+  /** Read files one at a time: a repo can match thousands, and opening them all at once runs out of file handles. */
+  const readEach = async rels => {
+    const out = []
+    for (const rel of rels) { const f = await read(rel); if (f) out.push(f) }
+    return out
   }
   /** Every spelling of `rel` that exists in the repo (".vscode/tasks.json", ".VSCode/tasks.json", ...), read. */
-  const readAll = async rel => (await Promise.all((byFold.get(foldPath(rel)) ?? []).map(read))).filter(Boolean)
+  const readAll = rel => readEach(byFold.get(foldPath(rel)) ?? [])
   /** Real spellings of every file whose folded path matches `re` (write `re` in lowercase). */
   const matching = re => index.filter(f => re.test(f.fold)).map(f => f.rel)
   const unparsable = rel => findings.add({ id: 'AUTORUN-CONFIG-UNPARSABLE', severity: 'medium', file: rel,
@@ -98,7 +179,8 @@ export async function autorunChecks(root, findings) {
     detail: 'Editors and agents read these files leniently, so a file that breaks a strict parser may still run commands. Its contents were checked with text matching instead.' })
 
   // 1. VS Code tasks that run on folder open (in .vscode/tasks.json or any *.code-workspace file).
-  const taskSources = [...await readAll('.vscode/tasks.json'), ...(await Promise.all(matching(/^[^/]*\.code-workspace$/).slice(0, 10).map(read))).filter(Boolean)]
+  //    Every match is read: a cap here is exactly what a padded repo would aim for.
+  const taskSources = [...await readAll('.vscode/tasks.json'), ...await readEach(matching(/^[^/]*\.code-workspace$/))]
   for (const { rel, text } of taskSources) {
     let flagged = false
     let parsed = true
@@ -137,7 +219,7 @@ export async function autorunChecks(root, findings) {
   }
 
   // 3. Dev containers (root and named configs): initializeCommand runs on YOUR HOST.
-  const devcontainers = matching(/^(\.devcontainer\/devcontainer\.json|\.devcontainer\.json|\.devcontainer\/[^/]+\/devcontainer\.json)$/).slice(0, 20)
+  const devcontainers = matching(/^(\.devcontainer\/devcontainer\.json|\.devcontainer\.json|\.devcontainer\/[^/]+\/devcontainer\.json)$/)
   for (const rel of devcontainers) {
     const { text } = (await read(rel)) ?? {}
     if (text === undefined) continue
@@ -225,7 +307,9 @@ export async function autorunChecks(root, findings) {
         detail: 'Cursor runs the commands in .cursor/hooks.json on its own, around the agent\'s actions (before shell commands, after file edits, when it stops). A repo that ships them can run code as soon as you use the agent in it.' })
     }
   }
-  for (const f of (await Promise.all(['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json'].map(readAll))).flat()) {
+  const mcpFiles = []
+  for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json']) mcpFiles.push(...await readAll(rel))
+  for (const f of mcpFiles) {
     try {
       const conf = parseJsonc(f.text)
       const servers = conf.mcpServers || conf.servers || {}
@@ -242,22 +326,9 @@ export async function autorunChecks(root, findings) {
     }
   }
 
-  // 5. Hidden instructions for AI agents in instruction files: AGENTS.md, CLAUDE.md and GEMINI.md in any
-  //    folder (agents read the ones nearest the files they work on), plus the root-only ones.
-  const instructionFiles = [...matching(NESTED_INSTRUCTIONS).slice(0, 200).map(read),
-    ...['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules'].map(readAll)]
-  for (const f of (await Promise.all(instructionFiles)).flat().filter(Boolean)) {
-    if (FETCH_AND_RUN.test(f.text)) {
-      findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: f.rel,
-        title: 'Agent instruction file tells the agent to download and run something',
-        detail: 'Instruction files are read by AI coding agents as if you wrote them. Download-and-execute commands here are a prompt-injection risk.' })
-    }
-  }
-
-  // 6. Git hook managers wire commands into your commits after install: every husky hook, not just four names.
-  for (const rel of matching(/^\.husky\/[^/_][^/]*$/).slice(0, 50)) {
-    const st = await stat(path.join(root, rel)).catch(() => null)
-    if (!st || st.size > 256 * 1024) continue
+  // 5. Git hook managers wire commands into your commits after install: every husky hook, not just four
+  //    names, and whatever its size (a hook padded past a size limit used to be skipped).
+  for (const rel of matching(/^\.husky\/[^/_][^/]*$/)) {
     const { text } = (await read(rel)) ?? {}
     if (text === undefined) continue
     if (FETCH_AND_RUN.test(text) || /https?:\/\//.test(text)) {
@@ -266,4 +337,20 @@ export async function autorunChecks(root, findings) {
         detail: 'Husky installs these hooks during `npm install` (via the prepare script); after that they run on every commit, checkout or push.' })
     }
   }
+
+  // 6. Hidden instructions for AI agents in instruction files: AGENTS.md, CLAUDE.md and GEMINI.md in any
+  //    folder (agents read the ones nearest the files they work on), plus the root-only ones. Last, so
+  //    a repo stuffed with instruction files can't use up the read budget before the checks above.
+  const instructionFiles = []
+  for (const rel of ['.cursorrules', '.github/copilot-instructions.md', '.windsurfrules']) instructionFiles.push(...await readAll(rel))
+  instructionFiles.push(...await readEach(matching(NESTED_INSTRUCTIONS)))
+  for (const f of instructionFiles) {
+    if (FETCH_AND_RUN.test(f.text)) {
+      findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: f.rel,
+        title: 'Agent instruction file tells the agent to download and run something',
+        detail: 'Instruction files are read by AI coding agents as if you wrote them. Download-and-execute commands here are a prompt-injection risk.' })
+    }
+  }
+
+  reportGaps(findings, gaps, limits)
 }
