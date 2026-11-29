@@ -226,6 +226,8 @@ test('host gate: a nested bundled entry whose "version" is a URL is refused (aud
 test('a lockfile generated in the sandbox must use plain registry URLs too (no dot segments or %2e)', () => {
   const entry = { version: '1.0.0', resolved: 'https://registry.npmjs.org/esbuild/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz', integrity: 'sha512-AAAA' }
   assert.throws(() => validateGeneratedLockfile(JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/esbuild': entry } })), HandoffError)
+})
+
 test('.NET projects are never restored automatically, and the handoff says why', () => {
   assert.equal(dotnetHandoffNote({ kind: 'npm' }), null)
   assert.equal(dotnetHandoffNote(null), null)

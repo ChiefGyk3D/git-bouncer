@@ -768,7 +768,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const otherFeeds = []
   for (const rel of byKind.nugetConfig) {
     const t = await load(rel)
-    if (t !== null) otherFeeds.push(...nugetConfigFindings(rel, t, findings, fileSet))
+    if (t !== null) for (const feed of nugetConfigFindings(rel, t, findings, fileSet)) otherFeeds.push(feed) // no push(...): the repo controls the count
   }
 
   // Known-bad names (the IOC snapshot) for SDKs, tools and lockfile entries. (Package references in

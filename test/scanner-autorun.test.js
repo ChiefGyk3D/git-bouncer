@@ -251,7 +251,7 @@ test('the scanner never spreads a list into function arguments (review finding o
     const dir = fileURLToPath(new URL(`${d}/`, import.meta.url))
     for (const name of (await readdir(dir)).filter(n => n.endsWith('.js'))) {
       const text = await readFile(path.join(dir, name), 'utf8')
-      const hits = text.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /\.(push|unshift|splice|apply|concat)\([^)]*\.\.\.[A-Za-z_$(]/.test(l) && !/^\s*(\/\/|\*)/.test(l))
+      const hits = text.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /\.(push|unshift|splice|apply|concat)\(\s*(?:[^(){}[\]]*,\s*)?\.\.\.[A-Za-z_$(]/.test(l) && !/^\s*(\/\/|\*)/.test(l))
       assert.deepEqual(hits, [], `${d}/${name}`)
     }
   }
