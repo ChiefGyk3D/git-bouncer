@@ -6,9 +6,10 @@
 
 import { openSync, readSync, closeSync, fstatSync } from 'node:fs'
 
-// How much of a file's start is read for its header, and how many lines it may have. A header still going
-// at either limit counts as a file-based app (fail closed).
-export const HEADER_LIMITS = Object.freeze({ bytes: 64 * 1024, lines: 2000, scriptBytes: 1024 * 1024 })
+import { decodeMsbuild } from '../xml.js'
+
+// How much of a file is read for its directives. A file past this is a file-based app anyway (fail closed).
+export const HEADER_LIMITS = Object.freeze({ bytes: 4 * 1024 * 1024 })
 
 /** The first `n` bytes of a file (all of it if smaller), and its size. */
 export function readHead(abs, n) {
@@ -22,74 +23,102 @@ export function readHead(abs, n) {
   } catch { return null } finally { if (fd !== undefined) closeSync(fd) }
 }
 
+// Roslyn ends a line at \r, \n, U+0085, U+2028 and U+2029, and skips \t, \v, \f, U+001A (Ctrl-Z) and every
+// Unicode space separator (and a byte-order mark) as whitespace. Its exact rules for where the directive
+// header ends aren't re-implemented here: git-bouncer fails closed instead (1.1.0 release audit, round 2).
+const LINE_BREAK = /\r\n|[\r\n\u0085\u2028\u2029]/
+const EDGE = /^[\s\u001A\uFEFF]+|[\s\u001A\uFEFF]+$/gu
+const DIRECTIVE_LINE = /(?:^|[\r\n\u0085\u2028\u2029])[\s\u001A\uFEFF]*#[:!]/u
+
 /**
- * The directives at the top of a C# file: before its first line that isn't blank, a comment, a `#!` line,
- * a `#:` directive or another preprocessor line (`#nullable`, `#region`, ...), which is where the SDK reads them.
- * @returns {{directives: {kind: string, value: string, line: number}[], capped: boolean}}
- *   kind: 'shebang', or the word after `#:` (package, sdk, property, project, ...), lowercased;
- *   capped: the header was still going when the text (or `maxLines`) ran out at a read limit
+ * The ways a compiler could read these bytes: by byte-order mark (UTF-8/16/32, else UTF-8), and as Latin-1
+ * (what a file that isn't valid UTF-8 may fall back to, where the byte 0x85 is U+0085, a line break).
  */
-export function leadingDirectives(text, { maxLines = HEADER_LIMITS.lines, truncated = false } = {}) {
-  const lines = String(text).replace(/^\uFEFF/, '').split(/\r\n|\n|\r/)
-  const directives = []
-  let inBlock = false
-  let i = 0
-  let ended = false
-  for (; i < lines.length && i < maxLines; i++) {
-    let t = lines[i].trim()
-    if (inBlock) {
-      const end = t.indexOf('*/')
-      if (end === -1) continue
-      inBlock = false
-      t = t.slice(end + 2).trim()
-      if (!t || t.startsWith('//')) continue
-      ended = true
-      break
-    }
-    if (!t || t.startsWith('//')) continue
-    if (t.startsWith('/*')) {
-      const end = t.indexOf('*/', 2)
-      if (end === -1) { inBlock = true; continue }
-      const rest = t.slice(end + 2).trim()
-      if (!rest || rest.startsWith('//')) continue
-      ended = true
-      break
-    }
-    if (t.startsWith('#!')) { directives.push({ kind: 'shebang', value: t.slice(2).trim(), line: i + 1 }); continue }
-    if (t.startsWith('#:')) {
-      const m = /^#:\s*([A-Za-z][\w-]*)\s*(.*)$/.exec(t)
-      directives.push({ kind: m ? m[1].toLowerCase() : '', value: m ? m[2].trim() : t.slice(2).trim(), line: i + 1 })
-      continue
-    }
-    if (t.startsWith('#')) continue // #nullable, #region, #if, ...
-    ended = true
-    break
-  }
-  // Still in the header when the lines (or the bytes read) ran out at a limit: can't tell what follows.
-  const capped = !ended && (i >= maxLines || truncated)
-  return { directives, capped }
+export function readings(buf) {
+  const a = decodeMsbuild(buf).text
+  const b = buf.toString('latin1')
+  return a === b ? [a] : [a, b]
 }
 
-/** Read a .cs file's header from disk. null: not readable (the content checks report unreadable files). */
+/**
+ * Every `#:` and `#!` line in a C# file, in any reading of it, anywhere in it: Roslyn reads `#:` directives
+ * only at the top, but where "the top" ends depends on whitespace and line-break rules a scanner can get
+ * wrong, so every such line counts (a directive after code is a compile error, so ordinary code has none).
+ * @returns {{directives: {kind: string, value: string, line: number}[], capped: boolean}}
+ *   kind: 'shebang', or the word after `#:` (package, sdk, property, project, ...), lowercased;
+ *   capped: the file is larger than git-bouncer reads (it counts as an app, and its directives as unread)
+ */
+export function directivesOf(buf, { truncated = false } = {}) {
+  const seen = new Set()
+  const directives = []
+  for (const text of readings(buf)) {
+    if (!DIRECTIVE_LINE.test(text)) continue
+    const lines = text.split(LINE_BREAK)
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].replace(EDGE, '')
+      let d = null
+      if (t.startsWith('#!')) d = { kind: 'shebang', value: t.slice(2).replace(EDGE, ''), line: i + 1 }
+      else if (t.startsWith('#:')) {
+        const m = /^#:[\s\u001A\uFEFF]*([A-Za-z][\w-]*)[\s\u001A\uFEFF]*(.*)$/u.exec(t)
+        d = { kind: m ? m[1].toLowerCase() : '', value: (m ? m[2] : t.slice(2)).replace(EDGE, ''), line: i + 1 }
+      }
+      if (!d) continue
+      const k = `${d.kind}\u0000${d.value}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      directives.push(d)
+    }
+  }
+  return { directives, capped: truncated }
+}
+
+/** Read a .cs file's directives from disk. null: not readable (the content checks report unreadable files). */
 export function fileBasedHeader(abs) {
   const h = readHead(abs, HEADER_LIMITS.bytes)
   if (!h) return null
-  return leadingDirectives(h.buf.toString('utf8'), { truncated: h.size > h.buf.length })
+  return directivesOf(h.buf, { truncated: h.size > h.buf.length })
 }
 
-/** Is this C# file a file-based app (any `#:` or `#!` directive in its header, or a header past the limits)? */
+/** Is this C# file a file-based app (any `#:` or `#!` line, or too large to read)? */
 export function isFileBasedApp(abs) {
   const h = fileBasedHeader(abs)
   return h !== null && (h.directives.length > 0 || h.capped)
 }
 
-const NUGET_REF = /#r\s+"nuget:/i
+// `#r "nuget: Id, 1.0"` (C# and F# scripts), `#r @"nuget: ..."` and `#r """nuget: ..."""` (F#), and
+// dotnet-script's `#load "nuget: Id, 1.0"`.
+const NUGET_DIRECTIVE = /#(?:r|load)[\s\u001A\uFEFF]+(?:@|""")?"?[\s\u001A\uFEFF]*nuget[\s\u001A\uFEFF]*:([^"\r\n\u0085\u2028\u2029]*)/giu
 
-/** Does a .csx/.fsx script pull NuGet packages (`#r "nuget: ..."`)? Past the read limit without one: yes (fail closed). */
+/**
+ * The NuGet packages a .csx/.fsx script pulls, read by byte-order mark (and as Latin-1). `capped`: the
+ * script is larger than git-bouncer reads (it counts as pulling packages, and the rest is unread).
+ * @returns {{packages: {id: string, version: string|null}[], uses: boolean, capped: boolean}}
+ */
+export function scriptPackages(abs) {
+  const h = readHead(abs, HEADER_LIMITS.bytes)
+  if (!h) return { packages: [], uses: false, capped: false }
+  const packages = []
+  const seen = new Set()
+  let uses = false
+  for (const text of readings(h.buf)) {
+    for (const m of text.matchAll(NUGET_DIRECTIVE)) {
+      uses = true
+      const [idPart, ...rest] = m[1].split(',')
+      const id = idPart.replace(EDGE, '')
+      const version = rest.join(',').replace(EDGE, '').replace(/^version\s*=\s*/i, '') || null
+      const k = `${id}\u0000${version}`
+      if (!id || seen.has(k)) continue
+      seen.add(k)
+      packages.push({ id, version })
+    }
+  }
+  const capped = h.size > h.buf.length
+  return { packages, uses: uses || capped, capped }
+}
+
+/** Does a .csx/.fsx script pull NuGet packages? Past the read limit: yes (fail closed). */
 export function scriptUsesNuget(abs) {
-  const h = readHead(abs, HEADER_LIMITS.scriptBytes)
-  if (!h) return false
-  return NUGET_REF.test(h.buf.toString('utf8')) || h.size > h.buf.length
+  return scriptPackages(abs).uses
 }
 
 /**

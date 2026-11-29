@@ -33,7 +33,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { addDotnetFloor, isXcodeProjectFile } from './dotnet-floor.js'
-import { fileBasedHeader, nameAndVersion, propertyOf } from './filebased.js'
+import { fileBasedHeader, nameAndVersion, propertyOf, scriptPackages } from './filebased.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
@@ -2337,7 +2337,7 @@ function reportGaps(findings, gaps) {
     detail: `Some NuGet packages or .NET files could not be checked: ${gaps.slice(0, 8).join('; ')}${gaps.length > 8 ? '; ...' : ''}. Treat the result as incomplete.`.slice(0, 1400) })
 }
 
-const HEADER_LINES_SHOWN = '2,000 lines or 64 KiB'
+const HEADER_LINES_SHOWN = '4 MiB'
 
 // Properties MSBuild and the SDK give every project. Another package in the same build setting one is
 // ordinary (Cake.Sdk sets AssemblyName), unless the value it sets could change what a build step runs or
@@ -2398,7 +2398,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     const h = fileBasedHeader(path.join(root, rel))
     if (h && (h.directives.length || h.capped)) apps.push({ rel, ...h })
   }
-  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length + apps.length > 0
+  // C# and F# scripts that restore NuGet packages (`#r "nuget: Id, 1.0"`, `#load "nuget: ..."`).
+  const scripts = []
+  for (const rel of files) {
+    const ext = path.posix.extname(foldPath(rel))
+    if (ext !== '.csx' && ext !== '.fsx') continue
+    const sp = scriptPackages(path.join(root, rel))
+    if (sp.uses) scripts.push({ rel, ...sp })
+  }
+  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length + apps.length + scripts.length > 0
   // Never PASS a .NET repo (dotnet-floor.js): its own name check over this listing, plus `found`.
   addDotnetFloor(findings, files, { root, found })
   // Not a .NET repo. (A walk that hit its cap here is already SCAN-TRUNCATED from the content checks,
@@ -2491,7 +2499,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   // #:package is a PackageReference, #:sdk an MSBuild SDK, #:property a property, #:project a
   // ProjectReference: every rule for a project file then reads it (1.1.0 release audit).
   for (const app of apps) {
-    if (app.capped) gaps.push(`${app.rel} starts with more directive and comment lines than git-bouncer reads (${HEADER_LINES_SHOWN}), so its file-based app directives may not all have been read`)
+    if (app.capped) gaps.push(`${app.rel} is larger than git-bouncer reads for file-based app directives (${HEADER_LINES_SHOWN}), so they may not all have been read`)
     const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     const sdkNames = []
     const props = []
@@ -2509,7 +2517,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
         if (/^[A-Za-z_][\w.-]{0,200}$/.test(name)) props.push(`<${name}>${esc(value)}</${name}>`)
         else gaps.push(`${app.rel}:${dir.line}: a #:property directive git-bouncer could not read (${dir.value.slice(0, 60)})`)
       } else if (dir.kind === 'project') {
-        if (dir.value) items.push(`<ProjectReference Include="${esc(dir.value)}" />`)
+        // A folder is resolved the way the SDK's ProjectLocator does: the one file in it whose name ends in
+        // "proj" (GetFiles("*proj"), so "libproj" too). None or several: a gap (release audit round 2, M1).
+        const target = dir.value ? resolvePath(dir.value, app.rel) : null
+        const folded = target?.rel !== undefined ? foldPath(target.rel) : null
+        if (folded !== null && !byFold.has(folded) && (dirs.has(folded) || folded === '')) {
+          const inFolder = files.filter(f => foldPath(dirOf(f)) === folded && /proj$/.test(foldPath(path.posix.basename(f))))
+          if (inFolder.length === 1) items.push(`<ProjectReference Include="${esc(path.posix.relative(dirOf(app.rel) || '.', inFolder[0]))}" />`)
+          else gaps.push(`${app.rel}:${dir.line}: #:project ${dir.value.slice(0, 60)} is a folder with ${inFolder.length || 'no'} project files in it, so git-bouncer can't tell which one the SDK would use`)
+        } else if (dir.value) items.push(`<ProjectReference Include="${esc(dir.value)}" />`)
       } else gaps.push(`${app.rel}:${dir.line}: an unknown file-based app directive (#:${dir.kind}) git-bouncer does not check`)
     }
     const [mainSdk = 'Microsoft.NET.Sdk', ...moreSdks] = sdkNames
@@ -2646,6 +2662,12 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     }
   }
 
+  // C# and F# scripts: `#r "nuget: Id, 1.0"` (and `#load "nuget: ..."`) restores NuGet packages when the
+  // script runs or an editor opens it. Their packages go through the same checks (release audit round 2, M2).
+  for (const sp of scripts) {
+    if (sp.capped) gaps.push(`${sp.rel} is larger than git-bouncer reads for NuGet references (${HEADER_LINES_SHOWN})`)
+    for (const p of sp.packages) addRef(p.id, p.version === null ? [] : [p.version], sp.rel, 'PackageReference', LITERAL)
+  }
   for (const rel of byKind.packagesConfig) {
     const t = repo.readConfig(rel)
     if (t === null) { gaps.push(`${rel} could not be read`); continue }
