@@ -45,6 +45,8 @@ const TRIGGERS = {
   'upper case CARGO.TOML and BUILD.RS': { 'sub/CARGO.TOML': PKG, 'sub/BUILD.RS': '\n' },
   'case spelling .CARGO/Config.Toml': { '.CARGO/Config.Toml': '\n' },
   'case spelling Rust-Toolchain.TOML': { 'Rust-Toolchain.TOML': '\n' },
+  'only Rust sources: src/main.rs': { 'src/main.rs': MAIN },
+  'only Rust sources: lib.rs, nested, upper case': { 'a/b/lib.rs': '\n', 'c/MAIN.RS': '\n' },
   'workspace member only': { 'crates/a/Cargo.toml': PKG, 'crates/a/src/lib.rs': '\n' },
 }
 for (const [name, files] of Object.entries(TRIGGERS)) {
@@ -64,10 +66,10 @@ for (const [name, files] of Object.entries(TRIGGERS)) {
 test('false positives: a repo with none of those names does not trigger it', async () => {
   for (const files of [
     { 'package.json': '{"name":"x"}', 'index.js': '1\n' },
-    { 'src/main.rs': MAIN, 'README.md': 'x' },
     { '.cargo/notes.txt': 'x', 'README.md': 'x' },
-    { 'cargo.toml.bak': PKG, 'mybuild.rs': '\n', 'config.toml': '\n', 'docs/rust-toolchain.md': 'x' },
+    { 'cargo.toml.bak': PKG, 'config.toml': '\n', 'docs/rust-toolchain.md': 'x' },
     { 'cargo/config.toml': '\n', 'x.cargo/config': '\n' },
+    { 'notes.rs.txt': 'x', 'rs/readme.md': 'x', 'src/rs': 'x', 'a.rsx': 'x' },
   ]) {
     const all = await scan(files)
     assert.deepEqual(floor(all), [], Object.keys(files).join(', '))
@@ -76,8 +78,8 @@ test('false positives: a repo with none of those names does not trigger it', asy
 })
 
 test('isCargoBuildInput and addCargoFloor: names only, and added once', () => {
-  for (const n of ['Cargo.toml', 'a/Cargo.lock', 'x/build.rs', '.cargo/config', 'z/.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', 'a\\b\\Cargo.toml']) assert.ok(isCargoBuildInput(n), n)
-  for (const n of ['package.json', 'Cargo.toml.orig', 'build.rs.txt', 'config.toml', 'cargo/config.toml', 'src/lib.rs']) assert.ok(!isCargoBuildInput(n), n)
+  for (const n of ['Cargo.toml', 'a/Cargo.lock', 'x/build.rs', '.cargo/config', 'z/.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', 'a\\b\\Cargo.toml', 'src/main.rs', 'LIB.RS']) assert.ok(isCargoBuildInput(n), n)
+  for (const n of ['package.json', 'Cargo.toml.orig', 'build.rs.txt', 'config.toml', 'cargo/config.toml', 'src/lib.rs.txt', 'rs', 'x.rsx']) assert.ok(!isCargoBuildInput(n), n)
   const f = new Findings()
   assert.equal(addCargoFloor(f, ['README.md']), false)
   assert.equal(addCargoFloor(f, ['Cargo.toml']), true)

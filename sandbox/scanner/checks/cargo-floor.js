@@ -12,6 +12,7 @@
 // spellings count):
 //   Cargo.toml, Cargo.lock, build.rs, rust-toolchain, rust-toolchain.toml,
 //   .cargo/config, .cargo/config.toml
+// or any file whose name ends in .rs (a Rust source file: a repo with only .rs files is still a Rust repo).
 // NOT covered: the build scripts and proc macros of crates.io dependencies (they only exist once cargo
 // downloads them).
 
@@ -29,6 +30,7 @@ export function isCargoBuildInput(rel) {
   const p = foldPath(String(rel).replace(/\\/g, '/'))
   const base = path.posix.basename(p)
   if (NAMES.has(base)) return true
+  if (base.endsWith('.rs')) return true
   return CARGO_DIR_FILES.has(base) && path.posix.basename(path.posix.dirname(p)) === '.cargo'
 }
 
