@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A Cargo build that runs repo code is never called safe** (first step of #36; other build systems stay open). A repo with a `build.rs`, a `build =` key under `[package]` or a `proc-macro = true` crate gets `CARGO-BUILD-UNVERIFIED`: at best `? BUILD IT IN A SANDBOX`, exit code 2. The clean-result message says not to open the folder in an IDE on this machine (rust-analyzer runs build scripts and proc macros). Dependencies' build scripts are not analysed.
+
 ## 1.1.0
 
 .NET support, and a Codespaces sandbox for machines without Docker or Podman. Upgrade with `npm install -g git-bouncer@1.1.0`; the sandbox image is rebuilt automatically.

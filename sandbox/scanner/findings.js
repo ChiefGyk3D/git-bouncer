@@ -13,6 +13,8 @@ export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
 
 // git-bouncer never calls a .NET build safe (checks/dotnet-floor.js): this gap is on every .NET repo.
 export const DOTNET_FLOOR_ID = 'DOTNET-BUILD-UNVERIFIED'
+// Same idea for a Cargo build that runs repo code (build.rs, proc-macro crates): checks/cargo-floor.js.
+export const CARGO_FLOOR_ID = 'CARGO-BUILD-UNVERIFIED'
 
 // Findings that mean "a check didn't run to the end". The host makes the result INCOMPLETE when any of
 // these is present (src/commands/check.js imports this list), so the report caps below never drop one.
@@ -22,7 +24,7 @@ export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-
   'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',
   'DEP-NUGET-UNRESOLVED', 'DEP-NUGET-MISSING', 'DEP-NUGET-INCOMPLETE',
   // Not a check that stopped early: git-bouncer never calls a .NET build safe (checks/dotnet-floor.js).
-  'DOTNET-BUILD-UNVERIFIED'])
+  'DOTNET-BUILD-UNVERIFIED', 'CARGO-BUILD-UNVERIFIED'])
 
 const LIMITS = { title: 200, detail: 1500, evidence: 240, file: 400 }
 const MAX_FINDINGS = 400
