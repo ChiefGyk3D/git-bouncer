@@ -172,6 +172,11 @@ const OBJDIR = '\u0000obj/' // obj/ itself ($(MSBuildProjectExtensionsPath)), wh
 const ENCODING = '\u0000enc:' // a System.Text.Encoding, as a property function value
 
 // Properties MSBuild or the environment define, which a repo may also set (the values are unioned).
+// The SDK's output folders are set with Condition="'$(X)' == ''": a definition that leaves one empty (aspnetcore's
+// testassets have <OutputPath />) gets the SDK's default, so an empty value is never one of theirs (real-repo
+// rescan of 1.1.0: PublishDir = $(OutputPath) made "$(PublishDir)Directory.Build.props" look like the project folder).
+const DEFAULTED_WHEN_EMPTY = new Set(['outdir', 'outputpath', 'targetdir', 'intermediateoutputpath', 'baseoutputpath', 'publishdir',
+  'packageoutputpath', 'projectassetsfile', 'baseintermediateoutputpath', 'msbuildprojectextensionspath'])
 const WELL_KNOWN = new Map([
   ['nugetpackageroot', PKGROOT], ['nugetpackagefolders', PKGROOT], // NuGet's package folders (the global one first)
   ['msbuilduserextensionspath', `${USERDIR}MSBuild/`],
@@ -531,6 +536,7 @@ class Expander {
       acc.push(unique(pieces).join(' ').slice(0, MAX_EXPANDED))
     }
     this.stack.delete(name)
+    if (DEFAULTED_WHEN_EMPTY.has(name)) for (let i = acc.length - 1; i >= 0; i--) if (acc[i] === '' && acc.length > 1) acc.splice(i, 1)
     if (!acc.length) acc.push('')
     this.memo.set(name, res)
     return res
@@ -903,11 +909,25 @@ const directGuess = r => (r.kind === 'range' && r.min && r.minInc ? r.min : null
 
 // --- MSBuild files as data -------------------------------------------------------------------------
 
+/**
+ * A file's attribute values and text, for the whole-file download and LOLBin checks, without the names
+ * <UsingTask TaskName="..."> gives tasks: Arcade's Microsoft.DotNet.Arcade.Sdk.DownloadFile is a task's name,
+ * not a download (real-repo rescan of 1.1.0: aspnetcore). Downloads themselves are steps (taskSteps).
+ */
+function checkText(root) {
+  let out = ''
+  for (const e of descendants(root)) {
+    for (const [k, vs] of e.attrs) if (!(k === 'taskname' && e.local === 'usingtask')) for (const v of vs) out += ` ${v}`
+    if (e.text) out += ` ${e.text}`
+  }
+  return out
+}
+
 /** Parse one MSBuild file the way MSBuild reads it (../xml.js decodeMsbuild), and index the elements the checks look at. */
 function makeDoc(rel, key, bytes) {
   const d = decodeMsbuild(bytes)
   const p = parseXml(d.text, { msbuild: true })
-  const doc = { rel, key, text: d.text, root: p.root, error: p.error, flat: p.root ? flatText(p.root) : '' }
+  const doc = { rel, key, text: d.text, root: p.root, error: p.error, flat: p.root ? checkText(p.root) : '' }
   const ix = { props: [], items: [], itemDefs: [], tasks: [], usingTasks: [], targets: [], imports: [], sdks: [], projects: [], importish: [] }
   for (const el of descendants(p.root)) {
     const parent = el.parent?.local
@@ -1190,11 +1210,17 @@ function commandStep(world, kind, doc, el, raw, ex) {
     // In the repo: only a DLL/EXE committed to it (anything else: medium, or a gap when it can't be
     // worked out). In a package, `binary` is what counts.
     exe: world.kind === 'repo' ? runsCommittedProgram(world, all, doc.rel) : all.some(c => EXE_REF.test(c)),
-    unresolved: r.opaque, free: r.free,
+    unresolved: r.opaque, free: r.free, texts: all,
   })
 }
 
 const climbs = v => /(^|[\\/])\.\.([\\/]|$)/.test(v)
+/** A relative path to somewhere below the folder it's relative to: not rooted, no "..", not the folder itself. */
+const belowHere = v => {
+  const t = String(v).trim().replace(/\\/g, '/')
+  if (!t || t.includes('\u0000') || /^([A-Za-z]:|\/|~|%|\$)/.test(t) || climbs(t)) return false
+  return t.split('/').some(s => s && s !== '.')
+}
 // The files MSBuild imports from obj/ itself (Microsoft.Common.props/.targets: $(MSBuildProjectExtensionsPath)$(MSBuildProjectFile).*.props).
 const OBJ_IMPORTED = /\.[^.\\/]*proj\.[^\\/]*\.(props|targets)$/i
 
@@ -1216,8 +1242,18 @@ function writeVerdict(world, raw, r, ex, fromRel) {
   // The first thing the destination is built from: past a transform's @(Items->' and any quote.
   const lead = /^\s*(?:@\(\s*[\w.-]+\s*->\s*)?['"]?\s*\$\(\s*([A-Za-z_][\w-]*)\s*\)/.exec(raw)
   const leadFree = lead !== null && ex.undefinedNames(`$(${lead[1]})`, fromRel).length > 0
+  // Led by a build-output folder ($(OutDir), $(PublishDir), ...) that every definition keeps in the build
+  // output: the SDK's folder, or a relative folder below the project (<OutputPath>bin\</OutputPath>). A file
+  // written there is below the project, where Directory.Build.* and the other files MSBuild finds by walking up
+  // from a project's folder aren't imported from (real-repo rescan of 1.1.0: aspnetcore's Helix.targets copies
+  // Directory.Build.props into $(PublishDir)). A folder the repo or a package points elsewhere is checked at
+  // the value it gives.
+  let own = false
+  const leadOut = lead !== null && DEFAULTED_WHEN_EMPTY.has(lead[1].toLowerCase()) &&
+    ex.expand(`$(${lead[1]})`, fromRel).values.map(unescapeMsbuild).every(x => x.startsWith(OUTDIR) || x.startsWith(OBJDIR) || belowHere(x))
   let unresolved = false
   for (const v of r.values.map(unescapeMsbuild).flatMap(x => x.split(';')).map(x => x.trim()).filter(Boolean)) {
+    if (leadOut && !v.startsWith('\u0000') && belowHere(v)) continue // in a relative output folder below the project
     if (v.startsWith(OUTDIR) || v.startsWith(OBJDIR)) {
       if (climbs(v)) { if (SENSITIVE_DEST.test(v) || OBJ_IMPORTED.test(v)) return 'sensitive'; unresolved = true; continue }
       if (v.startsWith(OBJDIR) && OBJ_IMPORTED.test(v)) return 'sensitive'
@@ -1225,9 +1261,11 @@ function writeVerdict(world, raw, r, ex, fromRel) {
     }
     if (leadFree && !v.startsWith('\u0000')) { if (SENSITIVE_DEST.test(v)) return 'sensitive'; continue }
     const rooted = v.startsWith('\u0000') || /^([A-Za-z]:|[\\/]|~|[a-z][a-z0-9+.-]*:\/\/)/i.test(v)
-    if (sensitiveWrite(world, rooted ? v : `${world.kind === 'repo' ? PROJDIRS : PROJDIR}/${v}`, fromRel)) return 'sensitive'
+    const w = sensitiveWrite(world, rooted ? v : `${world.kind === 'repo' ? PROJDIRS : PROJDIR}/${v}`, fromRel)
+    if (w === true) return 'sensitive'
+    if (w === 'own') own = true
   }
-  return unresolved ? 'unresolved' : null
+  return own ? 'own' : unresolved ? 'unresolved' : null
 }
 
 /** Is a file written here run (or read as configuration) by a later build, an IDE or the shell? */
@@ -1253,37 +1291,58 @@ function sensitiveWrite(world, value, fromRel) {
   // and the .rsp files are in SENSITIVE_DEST). Any other .props there runs only if the repo's own build
   // imports it, so it's ordinary (review round 3: a generated BuildInfo.props). In a package, its own build
   // folders, which NuGet imports into every build that uses it.
+  let own = false
   for (const r of resolveAll(world, value, fromRel)) {
+    // Out of a package's own folder: another package (or another version of it) in NuGet's package cache.
+    if (world.kind === 'package' && (r.pkg || r.pkgVar || r.outside)) return true
     if (r.rel === undefined) continue
-    if (world.kind === 'package') { if (BUILD_FOLDERS.has(foldPath(r.rel).split('/')[0])) return true; continue }
+    // Inside this same package (its own folder, after ".." is resolved): its own build folders, which it
+    // ships anyway. Reported by reputation, like its other build steps (real-repo rescan of 1.1.0:
+    // Microsoft.WindowsAppSDK XmlPokes its own build .props). Another package's folder is PKGROOT/PKGVAR above.
+    if (world.kind === 'package') { if (BUILD_FOLDERS.has(foldPath(r.rel).split('/')[0])) own = true; continue }
     const base = path.posix.basename(foldPath(r.rel))
     if (!/^directory\.solution\.(props|targets)$|^(before|after)\..+\.sln\.targets$/.test(base)) continue
     const d = dirOf(r.rel)
     if (d === '' || world.solutionDirs.includes(d)) return true
   }
-  return false
+  return own ? 'own' : false
 }
 
 function taskSteps(world, doc, el, ex, out) {
   const t = el.local
   if (t === 'exec') for (const c of attrAll(el, 'command')) out.steps.push(commandStep(world, 'exec', doc, el, c, ex))
-  if (t === 'downloadfile') {
-    // In a package, a download during the build is the campaign's first stage; in the repo it is MSBUILD-DOWNLOAD.
-    out.steps.push(step('download', doc, el, `<DownloadFile SourceUrl="${attr(el, 'sourceurl') ?? ''}"`, { dangerous: world.kind === 'package' }))
+  if (t === 'downloadfile' || /download/.test(t)) {
+    // MSBuild's DownloadFile, or a custom task named like one (Arcade's Microsoft.DotNet.Arcade.Sdk.DownloadFile).
+    // A download on its own is a build step (MSBUILD-DOWNLOAD in the repo); one of a program, or one a later
+    // step runs, imports or loads (linkDownloads), is a FAIL (real-repo rescan of 1.1.0).
+    const src = ['sourceurl', 'uris', 'uri', 'url', 'address'].flatMap(a => attrAll(el, a)).join(' ')
+    const dests = []
+    for (const a of ['destinationfolder', 'destinationpath', 'destinationfile', 'destination', 'outputpath', 'outputfile']) {
+      for (const raw of attrAll(el, a)) for (const v of ex.expand(raw, doc.rel).values) dests.push({ attr: a, value: unescapeMsbuild(v) })
+    }
+    const names = ['destinationfilename', 'filename'].flatMap(a => attrAll(el, a)).flatMap(raw => ex.expand(raw, doc.rel).values.map(unescapeMsbuild))
+    const urlName = (/[^/?#\s]+(?=[?#]|$)/.exec(src.split(/\s+/).find(u => /^https?:\/\//i.test(u)) ?? '') ?? [''])[0]
+    const outputs = el.children.filter(c => c.local === 'output').flatMap(c => [...attrAll(c, 'itemname'), ...attrAll(c, 'propertyname')])
+    out.steps.push(step('download', doc, el, `<${el.name} ${src ? `SourceUrl="${src.slice(0, 120)}"` : ''}`.trim(), {
+      dangerous: world.kind === 'package' && urlToProgram(src), code: true, download: { dests, names: names.length ? names : urlName ? [urlName] : [], outputs } }))
   }
   const dests = WRITE_DESTINATIONS.get(t)
   if (dests) {
     let unresolved = null
     let hit = null
+    let own = null
     const free = []
     for (const d of dests.flatMap(a => attrAll(el, a))) {
       const r = ex.expand(d, doc.rel)
       const v = writeVerdict(world, d, r, ex, doc.rel)
       if (v === 'sensitive') { hit = d; break }
+      if (v === 'own') own ??= d
       if (v === 'unresolved') unresolved ??= d
       for (const n of r.free) free.push(n)
     }
     if (hit !== null) out.steps.push(step('write', doc, el, `<${el.name} ${hit.slice(0, 160)}`, { dangerous: true, code: true }))
+    // A package rewriting its own build files: judged by its reputation (reportPackage).
+    else if (own !== null) out.steps.push(step('write', doc, el, `<${el.name} ${own.slice(0, 160)}`, { code: true, ownWrite: true, unresolved: unresolved !== null }))
     // Where it writes can't be worked out: it could be any of the places above (round 2, H8).
     else if (unresolved !== null) out.steps.push(step('write', doc, el, `<${el.name} ${unresolved.slice(0, 160)}`, { code: true, unresolved: true }))
     else if (free.length) world.freeUses.push({ names: unique(free), where: `${doc.rel}: <${el.name}>` })
@@ -1470,7 +1529,41 @@ function analyzeWorld(world, ex) {
     }
     if (names.length) out.restoreHooks.push({ doc, names })
   }
+  linkDownloads(out.steps, ex)
   return out
+}
+
+/**
+ * Download, then run: a step that runs, imports or loads what a download step fetched (its destination
+ * file, the folder it downloads into plus the file name, or the item/property its <Output> names) makes both
+ * dangerous. A download on its own is only a build step (real-repo rescan of 1.1.0).
+ */
+function linkDownloads(steps, ex) {
+  const dls = steps.filter(s => s.kind === 'download' && s.download)
+  if (!dls.length) return
+  const norm = v => String(v).replace(/\\/g, '/').replace(/\/{2,}/g, '/').toLowerCase()
+  const specific = v => v.replace(/\u0000[a-z:]+\/?/g, '').replace(/[/.]/g, '').length >= 3 // more than a bare marker or "."
+  const tokens = new Map() // token -> the download step
+  for (const s of dls) {
+    const { dests, names, outputs } = s.download
+    for (const d of dests) {
+      const v = norm(d.value).replace(/\/+$/, '')
+      if (!v) continue
+      const folder = d.attr === 'destinationfolder' || d.attr === 'outputpath'
+      if (folder) for (const n of names) if (n.trim()) tokens.set(`${v}/${norm(n.trim())}`, s)
+      if (!folder || !names.length) if (specific(v)) tokens.set(v, s)
+    }
+    for (const o of outputs) if (/^[A-Za-z_][\w.-]*$/.test(o)) for (const t of [`@(${o}`, `$(${o})`, `%(${o}.`]) tokens.set(norm(t), s)
+  }
+  if (!tokens.size) return
+  for (const s of steps) {
+    if (s.kind === 'download' || !['exec', 'event', 'tool', 'taskasm', 'task', 'import', 'msbuild', 'unparsed'].includes(s.kind)) continue
+    const raws = [...(s.texts ?? []), s.evidence, ...(s.value === undefined ? [] : [s.value])]
+    const texts = raws.flatMap(t => [t, ...ex.expand(String(t), s.file).values.map(unescapeMsbuild)]).map(norm)
+    for (const [tok, dl] of tokens) {
+      if (texts.some(t => t.includes(tok))) { s.dangerous = true; dl.dangerous = true; break }
+    }
+  }
 }
 
 // --- reading the repo ------------------------------------------------------------------------------
@@ -1721,11 +1814,13 @@ function repoFindings(world, a, findings) {
     const rel = doc.rel
     const of = k => steps.filter(s => s.kind === k)
     const severe = list => list.some(s => s.dangerous || s.exe)
-    if (of('download').length && !of('exec').length) {
-      findings.add({ id: 'MSBUILD-DOWNLOAD', severity: urlToProgram(doc.flat) || /\b(curl|wget|iwr|Invoke-WebRequest|DownloadString)\b/i.test(doc.flat) ? 'high' : 'medium', file: rel,
-        evidence: of('download')[0].evidence,
-        title: 'Build file downloads a file during the build',
-        detail: 'MSBuild\'s DownloadFile task fetches something from the internet whenever this project builds, including the design-time builds Visual Studio, Rider and C# Dev Kit run when the project is opened.' })
+    // A download a later step runs, imports or loads (linkDownloads) is high wherever that step is.
+    const usedDownloads = of('download').filter(s => s.dangerous)
+    if (of('download').length && (!of('exec').length || usedDownloads.length)) {
+      findings.add({ id: 'MSBUILD-DOWNLOAD', severity: usedDownloads.length || urlToProgram(doc.flat) || /\b(curl|wget|iwr|Invoke-WebRequest|DownloadString)\b/i.test(doc.flat) ? 'high' : 'medium', file: rel,
+        evidence: (usedDownloads[0] ?? of('download')[0]).evidence,
+        title: usedDownloads.length ? 'Build file downloads a file and then runs, imports or loads it' : 'Build file downloads a file during the build',
+        detail: 'MSBuild\'s DownloadFile task (or a task like it) fetches something from the internet whenever this project builds, including the design-time builds Visual Studio, Rider and C# Dev Kit run when the project is opened.' })
     }
     for (const s of of('inline')) {
       if (!s.dangerous) continue
@@ -2132,7 +2227,21 @@ function reportPackage(h, findings, known) {
   const tier = h.verified ? 'verified' : h.downloads >= WELL_ESTABLISHED_DOWNLOADS ? 'popular' : 'little'
   const seen = h.downloads === null || h.downloads === undefined ? 'its download count could not be checked' : `${h.downloads.toLocaleString('en-US')} downloads on nuget.org`
   const note = () => { if (!known.includes(knownAs)) known.push(knownAs) }
-  const steps = h.steps
+  // A package rewriting files in its own build folders (in NuGet's package cache): verified, noted as low;
+  // well established but unverified, a warning; little-known, a FAIL. Writes anywhere else that later builds
+  // read are `dangerous` and a FAIL for everyone.
+  const ownWrites = h.steps.filter(s => s.ownWrite && !s.dangerous)
+  if (ownWrites.length) {
+    const s = ownWrites[0]
+    const sev = tier === 'verified' ? 'low' : tier === 'popular' ? 'medium' : 'high'
+    findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: sev, file: h.file, evidence: `${label}: ${s.file}: ${s.evidence}`.slice(0, 240),
+      title: `${tier === 'little' ? 'Little-known NuGet package' : 'NuGet package'} "${h.id}" rewrites its own build files during the build`,
+      detail: `${'A build step in this package changes a file in its own build folders. That folder is in NuGet\'s package cache, so the change applies to every later build of every project that uses this version of the package. '}${
+        tier === 'verified' ? 'Its owner is verified on nuget.org, so this is noted.'
+          : tier === 'popular' ? `It is widely used (${seen}), which is why this is a warning and not a FAIL, but its owner is not verified on nuget.org.`
+            : `Its owner is not verified on nuget.org, and it has ${seen}. Read these files before building.`}` })
+  }
+  const steps = h.steps.filter(s => !ownWrites.includes(s))
   const dangerous = steps.filter(s => s.dangerous)
   const programs = steps.filter(s => s.binary && !s.dangerous)
   const others = steps.filter(s => !s.binary && !s.dangerous)

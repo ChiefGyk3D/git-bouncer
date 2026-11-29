@@ -92,13 +92,21 @@ test('the same shapes still FAIL when the destination is somewhere later builds 
     "@(F -> '$(OutDir)..\\..\\Directory.Build.props')", // climbs out of the output folder
     "$(MSBuildProjectExtensionsPath)$(MSBuildProjectFile).evil.props", // obj/<project>.*.props: imported by Microsoft.Common.props
     "@(F -> '$(BaseIntermediateOutputPath)$(MSBuildProjectFile).x.targets')",
-    "@(F -> '$(MSBuildThisFileDirectory)%(Filename).targets')", // the package's own build folder
+    "@(F -> '$(MSBuildThisFileDirectory)../../../serilog/4.0.0/build/%(Filename).targets')", // another package's build folder
     'Directory.Build.props', // relative: the project's folder
     "@(F -> '$(LOCALAPPDATA)\\Microsoft\\MSBuild\\Current\\Microsoft.Common.targets\\ImportAfter\\%(Filename)%(Extension)')",
   ]) {
     const r = await scan(REF('Acme.Helpers'), { packages: pkg('Acme.Helpers', { 'build/Acme.Helpers.targets': copy(dest), 'x/a.txt': 'x' }), verified: ['Acme.Helpers'] })
     assert.equal(r.verdict, 'fail', `${dest}: ${ids(r.findings)}`)
   }
+  // Its own build folder is judged by its reputation (real-repo rescan: Microsoft.WindowsAppSDK XmlPokes its
+  // own .props): noted (low) when verified, a FAIL when little-known.
+  const ownDest = "@(F -> '$(MSBuildThisFileDirectory)%(Filename).targets')"
+  const ownVerified = await scan(REF('Acme.Helpers'), { packages: pkg('Acme.Helpers', { 'build/Acme.Helpers.targets': copy(ownDest), 'x/a.txt': 'x' }), verified: ['Acme.Helpers'] })
+  assert.ok(ownVerified.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'low'), ids(ownVerified.findings))
+  assert.equal(ownVerified.verdict, 'pass', ids(ownVerified.findings))
+  const ownLittle = await scan(REF('Acme.Helpers'), { packages: pkg('Acme.Helpers', { 'build/Acme.Helpers.targets': copy(ownDest), 'x/a.txt': 'x' }) })
+  assert.equal(ownLittle.verdict, 'fail', ids(ownLittle.findings))
   // A package that points the output folder somewhere else is checked at the value it gives.
   const moved = `<Project><PropertyGroup><OutDir>$(MSBuildProjectDirectory)\\</OutDir></PropertyGroup><Target Name="C" AfterTargets="Build"><Copy SourceFiles="x" DestinationFiles="$(OutDir)Directory.Build.targets" /></Target></Project>`
   assert.equal((await scan(REF('Acme.Helpers'), { packages: pkg('Acme.Helpers', { 'build/Acme.Helpers.targets': moved }) })).verdict, 'fail')

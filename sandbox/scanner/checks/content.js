@@ -191,6 +191,17 @@ export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|R
 export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
 
 /**
+ * A build file's text without its element names and <UsingTask TaskName="..."> values. Those name a task
+ * (MSBuild's own DownloadFile, Arcade's Microsoft.DotNet.Arcade.Sdk.DownloadFile): a download on its own is
+ * a build step, not fetch-and-run. What the steps' attributes and text say still counts, and dotnet.js
+ * links a download to a step that runs what it downloaded (real-repo rescan of 1.1.0: aspnetcore's
+ * WindowsHostingBundle/Product.targets).
+ */
+export function withoutTaskNames(text) {
+  return String(text).replace(/<\s*\/?\s*[A-Za-z_][\w.:-]*/g, '<').replace(/\bTaskName\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
+}
+
+/**
  * MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more).
  * A DLL or EXE an <Exec> runs makes it high only when that file is committed to the repo: one from a NuGet
  * package (inspected on its own), from the build output or behind a property is medium here (real-repo
@@ -198,7 +209,8 @@ export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wsc
  * @param {{rel?: string, committed?: (p: string) => boolean}} [opts]
  */
 export function msbuildExecSeverity(text, { rel = '', committed = () => false } = {}) {
-  const dl = FETCH_RUN.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
+  const t = withoutTaskNames(text)
+  const dl = FETCH_RUN.test(t) || urlToProgram(t) || MSBUILD_LOLBIN.test(t)
   let localBinary = false
   const dir = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel)
   for (const m of String(text).matchAll(/<\s*Exec\b[^>]{0,400}?\bCommand\s*=\s*(?:"([^"]{0,4000})"|'([^']{0,4000})')/gi)) {
