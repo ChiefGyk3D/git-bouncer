@@ -3,8 +3,9 @@
 // Where the Codespace is created FROM matters as much as the Codespace itself. Creating it from the
 // suspect repo would run that repo's devcontainer.json (postCreateCommand and friends) at creation
 // time, with a GitHub token in the environment. So it is created from git-bouncer's own repo, using
-// .devcontainer/sandbox/devcontainer.json (a pinned image with no lifecycle commands). The scanner is
-// copied in with `gh codespace cp` (literal paths, never --expand), the scanner starts from an empty
+// .devcontainer/sandbox/devcontainer.json (a pinned image with no lifecycle commands), and only when that
+// file on GitHub is byte for byte the one this version was released with (DEVCONTAINER_SHA256). The
+// scanner is copied in over ssh as base64, the scanner starts from an empty
 // environment plus PATH and HOME (so the Codespace's GITHUB_TOKEN and friends never reach it; its child
 // processes get the scanner's own minimal environment as in the container), and the Codespace is deleted
 // afterwards. Codespaces left behind by a crashed or interrupted run are swept on the next run.
@@ -15,6 +16,7 @@
 //
 // Cost: it uses your account's Codespaces allowance (personal accounts get a free monthly quota).
 
+import { createHash, randomBytes } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { run, which } from '../proc.js'
@@ -28,6 +30,18 @@ export const OSV = Object.freeze({
 
 export const SANDBOX_REPO = 'ylove/git-bouncer'
 export const DEVCONTAINER = '.devcontainer/sandbox/devcontainer.json'
+// SHA-256 of DEVCONTAINER as released with this version (a unit test keeps it equal to the file). The file
+// on GitHub is checked against it before every Codespace is created, so a change to the repo's branch can't
+// change the sandbox of versions already installed.
+export const DEVCONTAINER_SHA256 = 'a449b4afa1f33a1fa806d06956dbe10a270dc72b9b22b9304fd22dd49f4dd4fe'
+
+/**
+ * A branch of git-bouncer's own repo that BOUNCER_CODESPACE_BRANCH may name (for maintainers testing a PR's
+ * sandbox config): a plain branch name, not a ref path, a commit ID or anything with .. in it.
+ */
+export function validBranch(b) {
+  return typeof b === 'string' && /^[A-Za-z0-9._/-]{1,100}$/.test(b) && !/^[-/]|\/$|\.\.|\/\/|\.lock$|^refs\/|^[0-9a-f]{40}$/i.test(b)
+}
 
 /** Quote one argument for a POSIX shell. Every value passed over ssh goes through this. */
 export function shQuote(value) {
@@ -89,13 +103,21 @@ export function scanCommand({ url, ref }) {
   return args.join(' ')
 }
 
+// Every run's Codespace is named DISPLAY_NAME plus a random run ID, so an interrupted run can find (and
+// delete) its own Codespace even before `gh codespace create` has said its name.
 export const DISPLAY_NAME = 'git-bouncer sandbox'
+export const runDisplayName = () => `${DISPLAY_NAME} ${randomBytes(4).toString('hex')}`
 
-export function createArgs({ branch = 'main', machine = 'basicLinux32gb' } = {}) {
+export function createArgs({ branch = 'main', machine = 'basicLinux32gb', displayName = DISPLAY_NAME } = {}) {
   return ['codespace', 'create', '--repo', SANDBOX_REPO, '--branch', branch, '--devcontainer-path', DEVCONTAINER,
     ...(machine ? ['--machine', machine] : []), '--idle-timeout', '10m', '--retention-period', '1h',
-    '--display-name', DISPLAY_NAME, '--default-permissions']
+    '--display-name', displayName, '--default-permissions']
 }
+
+// ssh options for every session: no agent, X11 or port forwarding and no local commands, whatever the
+// user's ~/.ssh/config says (gh runs the system ssh, which reads it). A forwarded agent would put the
+// user's SSH keys within reach of anything in the VM.
+export const SSH_OPTIONS = ['-a', '-x', '-T', '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no']
 
 /**
  * @param {{exec?: typeof run, onLog?: (s: string) => void, branch?: string}} [opts]
@@ -103,17 +125,35 @@ export function createArgs({ branch = 'main', machine = 'basicLinux32gb' } = {})
  */
 export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = process.env.BOUNCER_CODESPACE_BRANCH || 'main', startTimeoutMs = 10 * 60_000, pollMs = 10_000, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now } = {}) {
   // BOUNCER_CODESPACE_BRANCH lets maintainers test a PR's sandbox config; it can only pick a branch of
-  // git-bouncer's own repo, never a different repo.
-  if (!/^[A-Za-z0-9._/-]{1,100}$/.test(branch) || branch.startsWith('-')) throw new Error('invalid BOUNCER_CODESPACE_BRANCH')
+  // git-bouncer's own repo, and the config there must still match DEVCONTAINER_SHA256. A bad value makes
+  // this runtime unavailable (with the reason), never a crash of the whole command.
+  const branchProblem = validBranch(branch) ? null : `BOUNCER_CODESPACE_BRANCH is not a plain branch name (${String(branch).slice(0, 40)})`
   // The real gh is looked up the way git and npm are (never from the current folder, which may be the
   // repo being checked: on Windows that folder is searched before PATH).
   let ghBin = exec === run ? undefined : 'gh'
   const gh = async (args, o = {}) => {
-    ghBin ??= (await which('gh')) ?? null
+    ghBin ??= (await which('gh', process.env, { exts: ['.EXE', '.COM'] })) ?? null // never a .cmd/.bat shim
     if (!ghBin) return { code: -1, stdout: '', stderr: 'gh not found', error: Object.assign(new Error('gh not found'), { code: 'ENOENT' }) }
     return exec(ghBin, args, { timeoutMs: 10 * 60_000, ...o })
   }
-  const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', command], o)
+  const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', ...SSH_OPTIONS, command], o)
+  /** The sandbox config on GitHub must be exactly the one this version was released with. */
+  const verifyConfig = async () => {
+    const r = await gh(['api', `repos/${SANDBOX_REPO}/contents/${DEVCONTAINER}?ref=${encodeURIComponent(branch)}`, '--jq', '.content'], { timeoutMs: 30_000 })
+    const got = r.code === 0 ? createHash('sha256').update(Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64')).digest('hex') : null
+    if (got !== DEVCONTAINER_SHA256) {
+      throw new Error(`the sandbox config on GitHub (${SANDBOX_REPO}, branch ${branch}) is not the one this version of git-bouncer was released with, so no Codespace was created. Update git-bouncer, or use Docker or Podman.`)
+    }
+  }
+  /** Our run's Codespace, found by its display name (when create was interrupted before naming it). */
+  const findByDisplayName = async displayName => {
+    const ls = await gh(['codespace', 'list', '--json', 'name,displayName,repository', '--limit', '100'], { timeoutMs: 60_000 })
+    if (ls.code !== 0) return null
+    try {
+      const hit = JSON.parse(ls.stdout).find(c => c?.displayName === displayName && c?.repository === SANDBOX_REPO && /^[A-Za-z0-9-]{1,90}$/.test(c?.name || ''))
+      return hit ? hit.name : null
+    } catch { return null }
+  }
   /**
    * `gh codespace create` can return while the Codespace is still being provisioned, and ssh gives up
    * waiting long before a large image is ready. Poll its state (GitHub's API) until it is Available.
@@ -135,11 +175,20 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     name: 'codespace',
 
     async available() {
+      if (branchProblem) return { ok: false, reason: branchProblem }
       const status = await gh(['auth', 'status'], { timeoutMs: 20_000 })
       if (status.error && status.error.code === 'ENOENT') return { ok: false, reason: 'the GitHub CLI (gh) is not installed' }
       if (status.code !== 0) return { ok: false, reason: 'gh is not signed in (run: gh auth login)' }
       const probe = await gh(['api', 'user/codespaces?per_page=1'], { timeoutMs: 20_000 })
-      if (probe.code === 0) return { ok: true }
+      if (probe.code === 0) {
+        // A Codespace created from git-bouncer's repo holds a token with the creator's access to it. For
+        // someone who can push there, an exploited scanner could change the sandbox everyone else uses.
+        const push = await gh(['api', `repos/${SANDBOX_REPO}`, '--jq', '.permissions.push'], { timeoutMs: 20_000 })
+        if (push.code === 0 && push.stdout.trim() === 'true' && process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER !== '1') {
+          return { ok: false, reason: `you can push to ${SANDBOX_REPO}, so a Codespace created from it would hold a token that can change git-bouncer itself (use Docker or Podman, or set BOUNCER_CODESPACE_ALLOW_MAINTAINER=1 to test it anyway)` }
+        }
+        return { ok: true }
+      }
       if (/codespace/.test(probe.stderr) && /scope/.test(probe.stderr)) {
         return { ok: false, reason: 'gh needs the "codespace" permission (run: gh auth refresh -h github.com -s codespace)' }
       }
@@ -150,18 +199,21 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
 
     /**
      * Delete git-bouncer sandbox Codespaces a crashed or interrupted run left behind: ours only (created
-     * from ylove/git-bouncer with our display name) and older than two hours, so a scan running in another
-     * terminal is never touched. (Each also has a one-hour retention period and a ten-minute idle timeout.)
+     * from ylove/git-bouncer, named DISPLAY_NAME or DISPLAY_NAME plus a run ID), no longer running (one in
+     * use, by a scan in another terminal or one kept for inspection, is Available and never touched), and
+     * created over fifteen minutes ago. (Each also has a ten-minute idle timeout and a one-hour retention.)
      */
     async sweepStale(now = Date.now()) {
-      const ls = await gh(['codespace', 'list', '--json', 'name,displayName,repository,createdAt', '--limit', '100'], { timeoutMs: 60_000 })
+      const ls = await gh(['codespace', 'list', '--json', 'name,displayName,repository,createdAt,state', '--limit', '100'], { timeoutMs: 60_000 })
       if (ls.code !== 0) return 0
       let list
       try { list = JSON.parse(ls.stdout) } catch { return 0 }
       let n = 0
       for (const c of Array.isArray(list) ? list : []) {
         const t = Date.parse(c?.createdAt)
-        if (c?.displayName === DISPLAY_NAME && c?.repository === SANDBOX_REPO && /^[A-Za-z0-9-]{1,90}$/.test(c?.name || '') && Number.isFinite(t) && now - t > 2 * 3600_000) {
+        const ours = typeof c?.displayName === 'string' && (c.displayName === DISPLAY_NAME || /^git-bouncer sandbox [0-9a-f]{8}$/.test(c.displayName))
+        const idle = typeof c?.state === 'string' && !/^(Available|Starting|Provisioning|Rebuilding|Queued|Created|Awaiting)$/.test(c.state)
+        if (ours && idle && c?.repository === SANDBOX_REPO && /^[A-Za-z0-9-]{1,90}$/.test(c?.name || '') && Number.isFinite(t) && now - t > 15 * 60_000) {
           await gh(['codespace', 'delete', '--codespace', c.name, '--force'], { timeoutMs: 2 * 60_000 }); n++
         }
       }
@@ -169,15 +221,23 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     },
 
     async scan({ url, ref, nonce, onSession = () => {} }) {
+      if (branchProblem) throw new Error(branchProblem)
+      if (branch !== 'main') onLog(`Using the sandbox config from branch ${branch} of ${SANDBOX_REPO} (BOUNCER_CODESPACE_BRANCH)`)
+      await verifyConfig()
       onLog('Creating a throwaway Codespace from git-bouncer\'s own sandbox config (about a minute)...')
-      let created = await gh(createArgs({ branch }))
-      if (created.code !== 0 && /machine/i.test(created.stderr)) created = await gh(createArgs({ branch, machine: null }))
-      const name = created.stdout.trim().split('\n').pop()
-      if (created.code !== 0 || !/^[A-Za-z0-9-]{1,90}$/.test(name || '')) {
-        throw new Error(`could not create a Codespace: ${created.stderr.trim().split('\n').pop() || 'unknown error'}`)
+      // Registered before create, by display name: an interrupt during the minute create takes still finds
+      // and deletes this run's Codespace.
+      const session = { engine: 'codespace', name: null, displayName: runDisplayName() }
+      onSession(session)
+      let created = await gh(createArgs({ branch, displayName: session.displayName }))
+      if (created.code !== 0 && /machine/i.test(created.stderr)) created = await gh(createArgs({ branch, machine: null, displayName: session.displayName }))
+      const name = created.stdout.trim().split('\n').find(l => /^[A-Za-z0-9-]{1,90}$/.test(l.trim()))?.trim() ?? await findByDisplayName(session.displayName)
+      if (created.code !== 0 || !name) {
+        const e = new Error(`could not create a Codespace: ${created.stderr.trim().split('\n').pop() || 'unknown error'}`)
+        e.session = session
+        throw e
       }
-      const session = { engine: 'codespace', name }
-      onSession(session) // registered at once, so an interrupt deletes the Codespace
+      session.name = name
       try {
         await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })
@@ -194,12 +254,16 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
 
     async readFile(session, relPath, maxBytes = 50 * 1024 * 1024) {
       if (!/^[A-Za-z0-9._-]+$/.test(relPath)) throw new Error('readFile only reads plain file names in the repo root')
+      if (!session?.name) return null
       const r = await ssh(session.name, `cat -- "$HOME/bouncer/work/repo/"${shQuote(relPath)}`, { timeoutMs: 2 * 60_000, maxStdout: maxBytes })
       return r.code === 0 && !r.truncated ? r.stdout : null
     },
 
     async destroy(session) {
       if (!session) return
+      // Interrupted before create said the name: look it up by this run's display name.
+      if (!session.name && session.displayName) session.name = await findByDisplayName(session.displayName)
+      if (!session.name) return
       const r = await gh(['codespace', 'delete', '--codespace', session.name, '--force'], { timeoutMs: 2 * 60_000 })
       if (r.code !== 0) {
         // A Codespace left running uses the account's allowance: say so, with the command to remove it.

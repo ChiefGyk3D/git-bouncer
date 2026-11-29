@@ -2,7 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
-import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, scannerCopyScript } from '../src/runtimes/codespace.js'
+import { createHash } from 'node:crypto'
+import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, DEVCONTAINER_SHA256, SSH_OPTIONS, validBranch, scannerCopyScript } from '../src/runtimes/codespace.js'
+
+// The real sandbox config, as GitHub's contents API returns it (base64, wrapped).
+const CONFIG_B64 = (await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url))).toString('base64').replace(/.{60}/g, '$&\n')
+const isConfigLookup = args => args[0] === 'api' && String(args[1]).startsWith('repos/ylove/git-bouncer/contents/')
+/** Answers the sandbox-config lookup with the real file, and passes everything else to exec. */
+const withConfig = (exec, b64 = CONFIG_B64) => async (cmd, args, o) => (isConfigLookup(args) ? { code: 0, stdout: `${b64}\n`, stderr: '' } : exec(cmd, args, o))
 
 test('shQuote makes any value a single inert shell word', () => {
   assert.equal(shQuote("it's"), "'it'\\''s'")
@@ -66,7 +73,7 @@ test('a failed setup still reports the Codespace so it gets deleted', async () =
     if (args[1] === 'ssh') return { code: 1, stdout: '', stderr: 'boom' }
     return { code: 0, stdout: '', stderr: '' }
   }
-  const rt = createCodespaceRuntime({ exec })
+  const rt = createCodespaceRuntime({ exec: withConfig(exec) })
   await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), e => e.session?.name === 'crispy-space-xyz')
   await rt.destroy({ name: 'crispy-space-xyz' })
   assert.ok(calls.includes('codespace delete'))
@@ -78,13 +85,18 @@ test('the scanner starts from an empty environment: no Codespace token reaches i
   assert.ok(!/GITHUB_TOKEN|GH_TOKEN/.test(cmd))
 })
 
-test('stale git-bouncer Codespaces (ours, over two hours old) are swept; others are left alone', async () => {
+test('left-behind git-bouncer Codespaces (ours, stopped, not brand new) are swept; running and other ones are left alone', async () => {
   const now = Date.parse('2026-11-29T12:00:00Z')
   const list = [
-    { name: 'old-ours', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z' },
-    { name: 'new-ours', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T11:30:00Z' },
-    { name: 'someone-elses', displayName: 'my work', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z' },
-    { name: 'same-name-other-repo', displayName: 'git-bouncer sandbox', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z' },
+    { name: 'old-ours', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z', state: 'Shutdown' },
+    { name: 'old-ours-run', displayName: 'git-bouncer sandbox 0a1b2c3d', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T11:00:00Z', state: 'Shutdown' },
+    { name: 'new-ours', displayName: 'git-bouncer sandbox 1a1b2c3d', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T11:50:00Z', state: 'Shutdown' },
+    { name: 'kept-in-use', displayName: 'git-bouncer sandbox 2a1b2c3d', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z', state: 'Available' },
+    { name: 'scan-starting', displayName: 'git-bouncer sandbox 3a1b2c3d', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z', state: 'Provisioning' },
+    { name: 'no-state', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z' },
+    { name: 'renamed', displayName: 'git-bouncer sandbox kept', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z', state: 'Shutdown' },
+    { name: 'someone-elses', displayName: 'my work', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z', state: 'Shutdown' },
+    { name: 'same-name-other-repo', displayName: 'git-bouncer sandbox', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z', state: 'Shutdown' },
   ]
   const deleted = []
   const exec = async (cmd, args) => {
@@ -92,8 +104,8 @@ test('stale git-bouncer Codespaces (ours, over two hours old) are swept; others 
     if (args[1] === 'delete') { deleted.push(args[args.indexOf('--codespace') + 1]); return { code: 0, stdout: '', stderr: '' } }
     return { code: 0, stdout: '', stderr: '' }
   }
-  assert.equal(await createCodespaceRuntime({ exec }).sweepStale(now), 1)
-  assert.deepEqual(deleted, ['old-ours'])
+  assert.equal(await createCodespaceRuntime({ exec }).sweepStale(now), 2)
+  assert.deepEqual(deleted, ['old-ours', 'old-ours-run'])
 })
 
 test('a Codespace that fails to delete is reported, with the command to delete it', async () => {
@@ -114,16 +126,16 @@ test('the scan waits until the Codespace is Available, and gives up clearly if i
     return { code: 0, stdout: '', stderr: '' }
   }
   const slept = []
-  const rt = createCodespaceRuntime({ exec, pollMs: 5, sleep: async ms => { slept.push(ms) } })
+  const rt = createCodespaceRuntime({ exec: withConfig(exec), pollMs: 5, sleep: async ms => { slept.push(ms) } })
   await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /could not prepare/)
   assert.equal(slept.length, 2, 'polled until Available, then went on to set up')
   assert.ok(seen.indexOf('codespace ssh') > seen.lastIndexOf('api user/codespaces/slow-start'))
 
-  const failed = createCodespaceRuntime({ exec: async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'bad\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Failed\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }), sleep: async () => {} })
+  const failed = createCodespaceRuntime({ exec: withConfig(async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'bad\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Failed\n', stderr: '' } : { code: 0, stdout: '', stderr: '' })), sleep: async () => {} })
   await assert.rejects(failed.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /did not start \(state: Failed\)/)
 
   let clock = 0
-  const stuck = createCodespaceRuntime({ exec: async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'stuck\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Provisioning\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }),
+  const stuck = createCodespaceRuntime({ exec: withConfig(async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'stuck\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Provisioning\n', stderr: '' } : { code: 0, stdout: '', stderr: '' })),
     startTimeoutMs: 50, pollMs: 10, now: () => clock, sleep: async ms => { clock += ms; if (clock > 1000) throw new Error('never gave up') } })
   await assert.rejects(stuck.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /did not start within/)
 })
@@ -147,4 +159,104 @@ test('the scanner is copied in over ssh as base64, not with scp (small images ha
       assert.deepEqual([...await readFile(p.join(home, 'bouncer', 'scanner', 'checks', 'x.js'))], [0, 1, 2, 255])
     }
   } finally { await rm(dir, { recursive: true, force: true }); await rm(home, { recursive: true, force: true }) }
+})
+
+test('DEVCONTAINER_SHA256 is the hash of the sandbox config this version ships', async () => {
+  assert.equal(createHash('sha256').update(await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url))).digest('hex'), DEVCONTAINER_SHA256)
+})
+
+test('no Codespace is created when the sandbox config on GitHub is not the one this version was released with', async () => {
+  for (const answer of [
+    { code: 0, stdout: `${Buffer.from('{"image":"evil","postCreateCommand":"x"}').toString('base64')}\n`, stderr: '' },
+    { code: 1, stdout: '', stderr: 'HTTP 404' },
+    { code: 0, stdout: 'not base64 at all\n', stderr: '' },
+  ]) {
+    const calls = []
+    const exec = async (cmd, args) => { calls.push(args.slice(0, 2).join(' ')); return isConfigLookup(args) ? answer : { code: 0, stdout: 'x\n', stderr: '' } }
+    await assert.rejects(createCodespaceRuntime({ exec, startTimeoutMs: 0, sleep: async () => {} }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /not the one this version/)
+    assert.ok(!calls.includes('codespace create'), 'nothing created')
+  }
+  // The lookup names the branch being used.
+  const seen = []
+  const exec = withConfig(async (cmd, args) => { seen.push(args); return { code: 1, stdout: '', stderr: 'stop' } })
+  await assert.rejects(createCodespaceRuntime({ exec: async (c, a, o) => { seen.push(a); return exec(c, a, o) }, branch: 'feature/x' }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }))
+  assert.ok(seen.some(a => isConfigLookup(a) && a[1].endsWith('?ref=feature%2Fx')))
+})
+
+test('people who can push to git-bouncer are not offered a Codespace created from it (unless they opt in)', async () => {
+  const exec = push => async (cmd, args) => (args[0] === 'api' && args[1] === 'repos/ylove/git-bouncer' ? { code: 0, stdout: `${push}\n`, stderr: '' } : { code: 0, stdout: '[]', stderr: '' })
+  const maintainer = await createCodespaceRuntime({ exec: exec('true') }).available()
+  assert.equal(maintainer.ok, false)
+  assert.match(maintainer.reason, /can push to ylove\/git-bouncer/)
+  assert.equal((await createCodespaceRuntime({ exec: exec('false') }).available()).ok, true)
+  process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER = '1'
+  try { assert.equal((await createCodespaceRuntime({ exec: exec('true') }).available()).ok, true) } finally { delete process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER }
+})
+
+test('every ssh session turns off agent, X11 and port forwarding, whatever ~/.ssh/config says', async () => {
+  const sshCalls = []
+  const exec = withConfig(async (cmd, args) => {
+    if (args[1] === 'create') return { code: 0, stdout: 'fwd-test\n', stderr: '' }
+    if (args[0] === 'api') return { code: 0, stdout: 'Available\n', stderr: '' }
+    if (args[1] === 'ssh') { sshCalls.push(args); return { code: 0, stdout: '', stderr: '' } }
+    return { code: 0, stdout: '', stderr: '' }
+  })
+  const rt = createCodespaceRuntime({ exec })
+  const r = await rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
+  await rt.readFile(r.session, 'package.json')
+  assert.ok(sshCalls.length >= 4)
+  for (const a of sshCalls) {
+    const i = a.indexOf('--')
+    assert.deepEqual(a.slice(i + 1, i + 1 + SSH_OPTIONS.length), SSH_OPTIONS)
+    assert.equal(a.length, i + 2 + SSH_OPTIONS.length, 'then exactly one command word')
+  }
+  for (const flag of ['-a', '-x', 'ClearAllForwardings=yes']) assert.ok(SSH_OPTIONS.includes(flag))
+})
+
+test('an interrupt while the Codespace is being created still finds and deletes it, by this run\'s name', async () => {
+  let session = null
+  let release
+  const created = new Promise(r => { release = r })
+  const deleted = []
+  const exec = withConfig(async (cmd, args) => {
+    if (args[1] === 'create') { await created; return { code: 130, stdout: '', stderr: 'interrupted' } }
+    if (args[1] === 'list') return { code: 0, stdout: JSON.stringify([{ name: 'someone-else', displayName: 'git-bouncer sandbox 00000000', repository: 'ylove/git-bouncer' }, { name: 'ours-xyz', displayName: session.displayName, repository: 'ylove/git-bouncer' }]), stderr: '' }
+    if (args[1] === 'delete') { deleted.push(args[args.indexOf('--codespace') + 1]); return { code: 0, stdout: '', stderr: '' } }
+    return { code: 0, stdout: '', stderr: '' }
+  })
+  const rt = createCodespaceRuntime({ exec })
+  const scanning = rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32), onSession: s => { session = s } })
+  await new Promise(r => setImmediate(r))
+  assert.ok(session && session.name === null && /^git-bouncer sandbox [0-9a-f]{8}$/.test(session.displayName), 'registered before create returns')
+  await rt.destroy(session) // what the interrupt handler does
+  assert.deepEqual(deleted, ['ours-xyz'])
+  release()
+  await assert.rejects(scanning)
+})
+
+test('create output with extra lines still yields the Codespace name; no name at all is looked up by display name', async () => {
+  const run = async stdout => {
+    let session
+    const exec = withConfig(async (cmd, args) => {
+      if (args[1] === 'create') return { code: 0, stdout, stderr: '' }
+      if (args[1] === 'list') return { code: 0, stdout: JSON.stringify([{ name: 'by-display-name', displayName: session.displayName, repository: 'ylove/git-bouncer' }]), stderr: '' }
+      if (args[0] === 'api') return { code: 0, stdout: 'Available\n', stderr: '' }
+      return { code: 1, stdout: '', stderr: 'stop' }
+    })
+    return createCodespaceRuntime({ exec }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32), onSession: s => { session = s } }).catch(e => e.session?.name)
+  }
+  assert.equal(await run('named-xyz\nhttps://github.com/codespaces/named-xyz\n'), 'named-xyz')
+  assert.equal(await run('https://github.com/codespaces/whatever\n'), 'by-display-name')
+})
+
+test('BOUNCER_CODESPACE_BRANCH must be a plain branch of git-bouncer; a bad one makes the runtime unavailable, not a crash', async () => {
+  for (const ok of ['main', '8-codespaces', 'feature/x', 'v1.1']) assert.ok(validBranch(ok), ok)
+  for (const bad of ['refs/pull/1/head', 'a'.repeat(40).replace(/a/g, 'f'), '../../x', 'a..b', 'x.lock', '/main', 'main/', 'a//b', '-x', 'my branch', '', 'a'.repeat(101)]) assert.ok(!validBranch(bad), bad)
+  let calls = 0
+  const rt = createCodespaceRuntime({ exec: async () => { calls++; return { code: 0, stdout: '', stderr: '' } }, branch: 'refs/pull/1/head' })
+  const a = await rt.available()
+  assert.equal(a.ok, false)
+  assert.match(a.reason, /BOUNCER_CODESPACE_BRANCH/)
+  await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /BOUNCER_CODESPACE_BRANCH/)
+  assert.equal(calls, 0, 'gh never called')
 })

@@ -179,7 +179,8 @@ export async function check(cmd, deps) {
       // queue): nothing was checked, so this is an error, said plainly, never an internal crash.
       const why = clean(String(e?.message ?? e), { max: 300 })
       out.note(`The sandbox could not run: ${why}`)
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why })}\n`)
+      if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
+      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
       return EXIT.ERROR
     }
     session = result.session
@@ -262,7 +263,7 @@ export async function check(cmd, deps) {
     await cleanup()
     if (session && keep && runtime && !json) {
       out.note(runtime.name === 'codespace'
-        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name})`
+        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
         : `Sandbox kept: ${session.name}`)
     }
   }
