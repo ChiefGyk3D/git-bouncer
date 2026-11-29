@@ -1,6 +1,6 @@
 {
   "name": "git-bouncer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Don't just git clone. A door check for repos you didn't write: ID check, sandboxed pat-down, then a verdict before anything touches your machine.",
   "keywords": [
     "security",
