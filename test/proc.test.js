@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { run, trustedPathDirs, which } from '../src/proc.js'
+import { killWindowsTree, run, trustedPathDirs, which } from '../src/proc.js'
 
 const procModule = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'proc.js')).href
 
@@ -106,4 +106,28 @@ test('run() timeout kills a descendant that holds the pipes, and returns within 
   // Give the kernel a moment to reap, then the descendant must be gone.
   await new Promise(res => setTimeout(res, 300))
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'descendant is still alive')
+})
+
+test('killWindowsTree starts taskkill by absolute System32 path with an args array, and falls back to child.kill', () => {
+  const calls = []
+  const handlers = {}
+  const stub = (file, args, options) => { calls.push({ file, args, options }); return { on: (ev, fn) => { handlers[ev] = fn } } }
+  const killed = []
+  const child = { pid: 4242, kill: sig => killed.push(sig) }
+  killWindowsTree(child, { spawnFn: stub, env: { SystemRoot: 'D:\\WinRoot' } })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].file, 'D:\\WinRoot\\System32\\taskkill.exe')
+  assert.deepEqual(calls[0].args, ['/T', '/F', '/PID', '4242'])
+  assert.equal(calls[0].options.cwd, 'D:\\WinRoot\\System32')
+  assert.equal(calls[0].options.shell, false)
+  handlers.error(new Error('boom'))
+  assert.deepEqual(killed, ['SIGKILL'])
+  // No SystemRoot: default folder, still absolute.
+  calls.length = 0
+  killWindowsTree(child, { spawnFn: stub, env: {} })
+  assert.equal(calls[0].file, 'C:\\Windows\\System32\\taskkill.exe')
+  // A synchronous spawn failure also falls back.
+  killed.length = 0
+  killWindowsTree(child, { spawnFn: () => { throw new Error('x') }, env: {} })
+  assert.deepEqual(killed, ['SIGKILL'])
 })
