@@ -2373,6 +2373,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     }
   }
   if (toolRefs.length) {
+    // bounded: the first six names are shown; every tool goes to OSV and the IOC check below.
     findings.add({ id: 'DOTNET-LOCAL-TOOLS', severity: 'low', file: toolRefs[0].file, evidence: toolRefs.slice(0, 6).map(r => `${r.id} ${r.version ?? ''}`.trim()).join(', ').slice(0, 200),
       title: `The repo pins ${toolRefs.length} .NET local tool(s)`,
       detail: 'These run when you type `dotnet tool run <name>` in this folder. They come from NuGet; their names and versions were checked against known-malware data, but the tools themselves were not inspected.' })
