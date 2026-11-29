@@ -53,6 +53,12 @@ const KNOWN_UNVERIFIED = new Map([
   ['nunit.analyzers', 'the analyzers that ship with NUnit, the second most used .NET test framework'],
 ])
 
+// A package with this many downloads on nuget.org is well established. Its build steps, scripts and
+// analyzers are only noted (unless they download or launch something). The campaigns this check is for
+// used brand-new packages with a few hundred downloads; MinVer, Shouldly or PolySharp have tens of millions.
+// Download counts can be inflated, which is why the dangerous shapes are checked whatever the count.
+export const WELL_ESTABLISHED_DOWNLOADS = 1_000_000
+
 // The SDKs that ship with the .NET SDK itself (not downloaded from NuGet).
 const BUILTIN_SDK = /^microsoft\.net\.sdk(\.[a-z0-9]+)*$/i
 const NUGET_HOSTS = /^(api\.nuget\.org|www\.nuget\.org|nuget\.org)$/i
@@ -546,11 +552,15 @@ export function inspectPackage(buf, id, version, ioc) {
   return { hooks, scripts, analyzers, iocFindings, deps }
 }
 
-/** Findings for one inspected package, now that we know whether its owner is verified. */
+/**
+ * Findings for one inspected package, now that we know its reputation: a verified ID prefix, or at least
+ * WELL_ESTABLISHED_DOWNLOADS downloads, makes it trusted unless something in it downloads or launches.
+ */
 function reportPackage(h, findings, known) {
   const label = `${h.id} ${h.version}${h.via ? ` (needed by ${h.via})` : ''}`
   const knownAs = `${h.id} ${h.version}`
-  const trusted = h.verified
+  const trusted = h.verified || h.downloads >= WELL_ESTABLISHED_DOWNLOADS
+  const seen = h.downloads === null || h.downloads === undefined ? 'its download count could not be checked' : `${h.downloads.toLocaleString('en-US')} downloads on nuget.org`
   const dangerous = h.hooks.filter(x => x.dangerous)
   if (h.hooks.length) {
     const local = h.hooks.filter(x => x.localBinary)
@@ -562,9 +572,12 @@ function reportPackage(h, findings, known) {
     } else if (trusted) {
       if (!known.includes(knownAs)) known.push(knownAs)
     } else {
+      // A little-known package that executes a binary it ships on every build is the campaign's shape (a
+      // .targets running a DLL/EXE): high. Other build steps (MSBuild tasks, commands) are medium, like an
+      // unknown npm install script. Well-established packages doing the same are only noted (above).
       findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: local.length ? 'high' : 'medium', file: h.file, evidence: `${label}: ${shown.file}: ${shown.evidence}`.slice(0, 240),
-        title: local.length ? `NuGet package "${h.id}" runs a program it ships on every build` : `NuGet package "${h.id}" runs commands or custom tasks during the build`,
-        detail: 'MSBuild imports this package\'s build files into your build automatically, and runs them on `dotnet build` and in the design-time builds your IDE runs when the project is opened. Its owner is not verified on nuget.org. Read these files before building.' })
+        title: local.length ? `Little-known NuGet package "${h.id}" runs a program it ships on every build` : `Little-known NuGet package "${h.id}" runs commands or custom tasks during the build`,
+        detail: `MSBuild imports this package's build files into your build automatically, and runs them on \`dotnet build\` and in the design-time builds your IDE runs when the project is opened. Its owner is not verified on nuget.org, and it has ${seen}. Read these files before building.` })
     }
   }
   if (h.scripts.length) {
@@ -572,14 +585,14 @@ function reportPackage(h, findings, known) {
     if (bad || !trusted) {
       findings.add({ id: 'DEP-NUGET-PS-SCRIPT', severity: bad ? 'high' : 'medium', file: h.file, evidence: `${label}: ${(bad ?? h.scripts[0]).file}${bad ? `: ${bad.evidence}` : ''}`.slice(0, 240),
         title: bad ? `NuGet package "${h.id}" ships a PowerShell script that downloads or runs code` : `NuGet package "${h.id}" ships PowerShell scripts that Visual Studio runs`,
-        detail: 'Visual Studio runs tools/init.ps1 when a solution that uses the package is opened, and install.ps1 when the package is added (packages.config projects).' })
+        detail: `Visual Studio runs tools/init.ps1 when a solution that uses the package is opened, and install.ps1 when the package is added (packages.config projects). ${bad ? '' : `Its owner is not verified on nuget.org, and it has ${seen}.`}`.trim() })
     } else if (!known.includes(knownAs)) known.push(knownAs)
   }
   if (h.analyzers.length) {
     if (!trusted) {
       findings.add({ id: 'DEP-NUGET-ANALYZER', severity: 'medium', file: h.file, evidence: `${label}: ${h.analyzers.slice(0, 2).join(', ')}`.slice(0, 240),
-        title: `NuGet package "${h.id}" adds analyzers that run inside the compiler and the IDE`,
-        detail: 'Analyzer DLLs are compiled code that runs on every build and as soon as the project is opened in Visual Studio, Rider or C# Dev Kit. Its owner is not verified on nuget.org.' })
+        title: `Little-known NuGet package "${h.id}" adds analyzers that run inside the compiler and the IDE`,
+        detail: `Analyzer DLLs are compiled code that runs on every build and as soon as the project is opened in Visual Studio, Rider or C# Dev Kit. Its owner is not verified on nuget.org, and it has ${seen}.` })
     } else if (!known.includes(knownAs)) known.push(knownAs)
   }
   if (h.sdk) {
@@ -894,29 +907,31 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   }
 
   // 4. What the packages do, once we know which come from verified owners.
-  const verified = new Map()
-  const isVerified = id => {
+  // Reputation from nuget.org's search service: a verified ID prefix, and the total download count.
+  const reputations = new Map()
+  const reputationOf = id => {
     const k = id.toLowerCase()
-    if (KNOWN_UNVERIFIED.has(k)) return Promise.resolve(true)
-    if (!search) return Promise.resolve(false)
-    if (!verified.has(k)) {
-      verified.set(k, get(`${search}?q=${encodeURIComponent(`packageid:${id}`)}&prerelease=true&semVerLevel=2.0.0&take=1`, 2 * 1024 * 1024)
+    if (KNOWN_UNVERIFIED.has(k)) return Promise.resolve({ verified: true, downloads: null })
+    if (!search) return Promise.resolve({ verified: false, downloads: null })
+    if (!reputations.has(k)) {
+      reputations.set(k, get(`${search}?q=${encodeURIComponent(`packageid:${id}`)}&prerelease=true&semVerLevel=2.0.0&take=1`, 2 * 1024 * 1024)
         .then(b => {
           const d = JSON.parse(b?.toString('utf8') ?? 'null')?.data?.[0]
-          return Boolean(d && String(d.id).toLowerCase() === k && d.verified === true)
+          if (!d || String(d.id).toLowerCase() !== k) return { verified: false, downloads: null }
+          return { verified: d.verified === true, downloads: Number.isSafeInteger(d.totalDownloads) && d.totalDownloads >= 0 ? d.totalDownloads : null }
         })
-        .catch(() => false)) // can't tell: treated as unverified
+        .catch(() => ({ verified: false, downloads: null }))) // can't tell: treated as little-known
     }
-    return verified.get(k)
+    return reputations.get(k)
   }
   const interesting = [...hookFindings.entries()].filter(([key, h]) => h.hooks.length || h.scripts.length || h.analyzers.length || sdkKeys.has(key))
-  await pool(interesting, limits.concurrency, async ([key, h]) => { h.verified = await isVerified(h.id); h.sdk = sdkKeys.has(key) })
+  await pool(interesting, limits.concurrency, async ([key, h]) => { Object.assign(h, await reputationOf(h.id)); h.sdk = sdkKeys.has(key) })
   const known = []
   for (const [, h] of interesting) reportPackage(h, findings, known)
   if (known.length) {
     findings.add({ id: 'DEP-NUGET-KNOWN-HOOKS', severity: 'info', evidence: known.slice(0, 8).join(', ').slice(0, 240),
-      title: `${known.length} NuGet package(s) from verified owners run build steps, scripts or analyzers`,
-      detail: 'These run during `dotnet build` and in your IDE. Their owners hold a verified ID prefix on nuget.org (or they are on git-bouncer\'s short list of well-known analyzers), and nothing in their build files downloads or launches anything unusual.' })
+      title: `${known.length} well-known NuGet package(s) run build steps, scripts or analyzers`,
+      detail: `These run during \`dotnet build\` and in your IDE. Each has a verified ID prefix on nuget.org or over ${WELL_ESTABLISHED_DOWNLOADS.toLocaleString('en-US')} downloads (or is on git-bouncer's short list of well-known analyzers), and nothing in their build files downloads or launches anything unusual.` })
   }
 
   // 5. Coverage.

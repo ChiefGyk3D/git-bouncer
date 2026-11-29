@@ -6,10 +6,10 @@ const FLAT = 'https://api.nuget.org/v3-flatcontainer/'
 const SEARCH = 'https://azuresearch-usnc.nuget.org/query'
 
 /**
- * @param {{packages?: Record<string, Buffer>, verified?: string[], index?: object, onRequest?: (url: string) => Response|undefined}} opts
+ * @param {{packages?: Record<string, Buffer>, verified?: string[], downloads?: Record<string, number>, index?: object, onRequest?: (url: string) => Response|undefined}} opts
  *   packages: 'Id@1.2.3' -> .nupkg bytes (the version as nuget.org normalizes it)
  */
-export function fakeNuget({ packages = {}, verified = [], index, onRequest } = {}) {
+export function fakeNuget({ packages = {}, verified = [], downloads = {}, index, onRequest } = {}) {
   const byId = new Map()
   for (const [key, buf] of Object.entries(packages)) {
     const at = key.lastIndexOf('@')
@@ -30,7 +30,7 @@ export function fakeNuget({ packages = {}, verified = [], index, onRequest } = {
     }
     if (url.startsWith(SEARCH)) {
       const q = decodeURIComponent(new URL(url).searchParams.get('q') || '').replace(/^packageid:/, '')
-      return json({ totalHits: 1, data: [{ id: q, verified: ok.includes(q.toLowerCase()) }] })
+      return json({ totalHits: 1, data: [{ id: q, verified: ok.includes(q.toLowerCase()), totalDownloads: downloads[q] ?? downloads[q.toLowerCase()] ?? 0 }] })
     }
     if (url.startsWith(FLAT)) {
       const parts = url.slice(FLAT.length).split('/').map(decodeURIComponent)
