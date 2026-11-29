@@ -107,6 +107,11 @@ const EXE_REF = /\.(dll|exe)\b/i
 
 // MSBuild properties that run something or decide what runs (review findings C1, C2, C4).
 const BUILD_EVENTS = new Set(['prebuildevent', 'postbuildevent']) // run through <Exec> by Microsoft.Common.targets
+// C++ (and other Visual Studio project systems) keep their build events as item metadata:
+// <ItemDefinitionGroup><PreBuildEvent><Command>...</Command></PreBuildEvent>, run by Microsoft.Cpp*.targets
+// as %(PreBuildEvent.Command); and <CustomBuild Include="x"><Command>...</Command></CustomBuild> items.
+// The 2021 ZINC "research projects" ran a DLL from a .vcxproj PreBuildEvent this way (review round 3, C-1).
+const ITEM_EVENTS = new Set(['prebuildevent', 'postbuildevent', 'prelinkevent', 'custombuildstep', 'custombuild'])
 const TOOL_PROPERTY = /(toolpath|toolexe|toolfullpath|hostpath|executablepath)$|^dotnet_host_path$/ // CscToolPath, CscToolExe, ...
 const TASK_ASSEMBLY_PROPERTY = /(tasksassembly|taskassembly)$/ // a DLL of custom tasks a <UsingTask> loads
 // Properties whose value is a file MSBuild imports. Any other property whose value is a file that MSBuild
@@ -133,7 +138,7 @@ const WRITE_DESTINATIONS = new Map([
 // file and the obj/<project>.*.props|targets files MSBuild imports, response files MSBuild reads by itself,
 // any NuGet.Config, git, editor and dev-container config, shell profiles and startup folders. Build files at
 // the repo root or next to a solution are checked in code (sensitiveWrite).
-const SENSITIVE_DEST = /\u0000user|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|Directory\.(Build|Packages)\.|(^|[\\/])(MSBuild|Directory\.Build)\.rsp|nuget\.config|(^|[\\/])\.git([\\/]|$)|(^|[\\/])\.(vscode|devcontainer|idea)([\\/]|$)|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|(^|[\s"';])~[\\/]|\/etc\/|[\\/]Startup([\\/]|$)|\.[^.\\/]*proj\.user(["'\s;]|$)|\.[^.\\/]*proj\.[^\\/]*\.(props|targets)(["'\s;]|$)|(^|[\\/])\.(bashrc|zshrc|profile|bash_profile|zprofile)(["'\s;]|$)/i
+const SENSITIVE_DEST = /\u0000(user|pkgroot|pkg:|sdk)|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|Directory\.(Build|Packages)\.|(^|[\\/])(MSBuild|Directory\.Build)\.rsp|nuget\.config|(^|[\\/])\.git([\\/]|$)|(^|[\\/])\.(vscode|devcontainer|idea)([\\/]|$)|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|(^|[\s"';])~[\\/]|\/etc\/|[\\/]Startup([\\/]|$)|\.[^.\\/]*proj\.user(["'\s;]|$)|\.[^.\\/]*proj\.[^\\/]*\.(props|targets)(["'\s;]|$)|(^|[\\/])\.(bashrc|zshrc|profile|bash_profile|zprofile|gitconfig)(["'\s;]|$)|(^|[\\/])\.(ssh|config)[\\/]|Library[\\/]LaunchAgents/i
 const TARGET_CHILDREN = new Set(['propertygroup', 'itemgroup', 'onerror'])
 // Item types the SDK and MSBuild define, which packages add to as a matter of course.
 const STANDARD_ITEMS = new Set(['compile', 'content', 'none', 'embeddedresource', 'reference', 'packagereference', 'projectreference', 'analyzer',
@@ -1178,8 +1183,10 @@ function commandStep(world, kind, doc, el, raw, ex) {
   const all = [raw, ...r.values.map(unescapeMsbuild)]
   return step(kind, doc, el, kind === 'event' ? `<${el.name}>${raw.trim().slice(0, 160)}` : `<${el.name} Command="${raw.slice(0, 160)}"`, {
     dangerous: all.some(c => downloads(c) || MSBUILD_LOLBIN.test(c)),
-    // A program or script, a file next to the build file, or a command that can't be worked out.
-    binary: r.incomplete || all.some(c => BINARY_REF.test(c) || c.includes(ROOT) || c.includes(PROJDIRS)),
+    // A program or script, or a file next to the build file. A command that can't be worked out is a
+    // coverage gap (`unresolved`), not a program: `echo Built $(TargetPath)` names no program of its own
+    // (review round 3, false positives).
+    binary: all.some(c => BINARY_REF.test(c) || c.includes(ROOT) || c.includes(PROJDIRS)),
     // In the repo: only a DLL/EXE committed to it (anything else: medium, or a gap when it can't be
     // worked out). In a package, `binary` is what counts.
     exe: world.kind === 'repo' ? runsCommittedProgram(world, all, doc.rel) : all.some(c => EXE_REF.test(c)),
@@ -1226,13 +1233,31 @@ function writeVerdict(world, raw, r, ex, fromRel) {
 /** Is a file written here run (or read as configuration) by a later build, an IDE or the shell? */
 function sensitiveWrite(world, value, fromRel) {
   if (SENSITIVE_DEST.test(value)) return true
-  // In the repo, a .props/.targets/.rsp file at the root or next to a solution: where Directory.Build.* and
-  // friends live, and what later builds of the whole repo pick up. In a package, its own build folders,
-  // which NuGet imports into every build that uses it.
+  // Into a folder global.json's sdk.paths points the dotnet command at: SDK code every later command runs.
+  const sdkPaths = world.sdkPaths ?? []
+  if (sdkPaths.length) {
+    const flat = value.replace(/\\/g, '/').toLowerCase()
+    if (sdkPaths.some(s => s.abs && (flat === s.abs || flat.startsWith(`${s.abs}/`)))) { world.sdkPathWritten = true; return true }
+    for (const r of resolveAll(world, value, fromRel)) {
+      if (r.rel === undefined) continue
+      const f = foldPath(r.rel)
+      // The repo root itself as an SDK folder: what the dotnet host reads from it (sdk/, host/, shared/, ...).
+      const inSdk = s => s.folder !== undefined && (s.folder === ''
+        ? /^(sdk|sdk-manifests|host|shared|packs|templates)(\/|$)|^dotnet(\.exe)?$/.test(f)
+        : f === s.folder || f.startsWith(`${s.folder}/`))
+      if (sdkPaths.some(inSdk)) { world.sdkPathWritten = true; return true }
+    }
+  }
+  // In the repo, at the root or next to a solution: the files MSBuild imports there by name when a
+  // solution is built (Directory.Solution.props/.targets, before./after.<name>.sln.targets; Directory.Build.*
+  // and the .rsp files are in SENSITIVE_DEST). Any other .props there runs only if the repo's own build
+  // imports it, so it's ordinary (review round 3: a generated BuildInfo.props). In a package, its own build
+  // folders, which NuGet imports into every build that uses it.
   for (const r of resolveAll(world, value, fromRel)) {
     if (r.rel === undefined) continue
     if (world.kind === 'package') { if (BUILD_FOLDERS.has(foldPath(r.rel).split('/')[0])) return true; continue }
-    if (!/\.(props|targets|rsp)$/i.test(r.rel)) continue
+    const base = path.posix.basename(foldPath(r.rel))
+    if (!/^directory\.solution\.(props|targets)$|^(before|after)\..+\.sln\.targets$/.test(base)) continue
     const d = dirOf(r.rel)
     if (d === '' || world.solutionDirs.includes(d)) return true
   }
@@ -1382,6 +1407,10 @@ function analyzeWorld(world, ex) {
       }
     }
     for (const el of ix.items) if (el.local === 'analyzer') for (const inc of attrAll(el, 'include')) out.analyzers.push({ doc, el, include: inc })
+    for (const el of [...ix.itemDefs, ...ix.items]) {
+      if (!ITEM_EVENTS.has(el.local)) continue
+      for (const cmd of itemMeta(el).get('command') ?? []) if (cmd.trim()) out.steps.push(commandStep(world, 'event', doc, el, cmd, ex))
+    }
     for (const el of ix.tasks) taskSteps(world, doc, el, ex, out)
     for (const el of ix.usingTasks) usingTaskStep(world, doc, el, ex, out)
     for (const t of importRefs(world, doc, ex)) {
@@ -2272,6 +2301,22 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
         detail: 'An MSBuild logger is a DLL that runs inside MSBuild for the whole build. `dotnet build` reads Directory.Build.rsp automatically, so every build in this folder loads it.' })
     }
   }
+  // global.json sdk.paths (.NET 10): folders the dotnet command loads SDK code from. Collected before the
+  // build files are analyzed, so a build step that writes into one is a write that later commands run.
+  const sdkPaths = [] // {rel: the global.json, path, folder?: folded repo-relative folder, abs?: lowercased absolute path}
+  for (const rel of byKind.globalJson) {
+    const t = repo.readConfig(rel)
+    if (t === null) continue
+    let g
+    try { g = parseJsonAll(t) } catch { continue }
+    for (const p of members(g, 'sdk').flatMap(s => members(s, 'paths')).flatMap(x => (Array.isArray(x) ? x : []))) {
+      if (typeof p !== 'string' || p === '$host$' || !p.trim()) continue
+      const r = resolvePath(p.replace(/[\\/]+$/, ''), rel)
+      if (r?.rel !== undefined) sdkPaths.push({ rel, path: p, folder: foldPath(r.rel) })
+      else sdkPaths.push({ rel, path: p, abs: p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() })
+    }
+  }
+  repo.sdkPaths = sdkPaths
   repo.ex = loadWorld(repo, unique([...projectSet, ...byKind.imports]))
   const ex = repo.ex
   const analysis = analyzeWorld(repo, ex)
@@ -2297,7 +2342,8 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
         let vals = sx.values.map(unescapeMsbuild).map(s => s.trim())
         if (kind === 'PackageDownload') vals = vals.flatMap(v => v.split(';').map(s => s.trim()))
         for (const v of unique(vals)) {
-          if (v === '' && (sx.incomplete || String(raw).trim() !== '')) continue // empty only because something wasn't defined
+          // An empty version (`<V></V>`, or a property nothing defines) is NuGet's "any version": its lowest
+          // (VersionRange.All; review round 3, C-5). '' is exactly that here.
           push(v)
         }
       }
@@ -2335,6 +2381,12 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       }
     }
   }
+  // Central package management only applies when ManagePackageVersionsCentrally is true. Unless every
+  // definition says true (none says false, in any project), a versionless PackageReference may get no
+  // central version at all, which NuGet resolves as any version, the lowest (review round 3, C-5).
+  const cpmDefs = repo.defs.get('managepackageversionscentrally') ?? []
+  const cpmValues = cpmDefs.flatMap(dd => (dd.text === null ? [null] : ex.expand(dd.text, dd.file).values.map(x => unescapeMsbuild(x).trim().toLowerCase())))
+  const cpmOn = cpmValues.length > 0 && cpmValues.every(x => x === 'true')
   const sdks = []
   for (const doc of repo.docs) {
     for (const el of doc.ix.items) {
@@ -2344,7 +2396,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       for (const rawId of attrAll(el, 'include')) {
         if (!idsByType.has(el.local)) idsByType.set(el.local, [])
         idsByType.get(el.local).push([rawId, doc.rel])
-        if (!specs.length && tag === 'PackageReference' && ex.expand(rawId, doc.rel).values.every(v => central.has(unescapeMsbuild(v).trim().toLowerCase()))) continue
+        if (!specs.length && tag === 'PackageReference' && cpmOn && ex.expand(rawId, doc.rel).values.every(v => central.has(unescapeMsbuild(v).trim().toLowerCase()))) continue
         addRef(rawId, specs, doc.rel, tag, ex)
       }
       // <PackageReference Update="X" PrivateAssets="all" /> only changes an item declared elsewhere.
@@ -2417,9 +2469,17 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     }
     const paths = members(g, 'sdk').flatMap(s => members(s, 'paths')).flatMap(p => (Array.isArray(p) ? p : [])).filter(p => typeof p === 'string' && p !== '$host$')
     if (paths.length) {
-      findings.add({ id: 'DOTNET-SDK-PATH', severity: 'high', file: rel, evidence: paths.slice(0, 4).join(', ').slice(0, 200),
-        title: 'global.json makes `dotnet` look for the .NET SDK in folders this repo chooses',
-        detail: '`sdk.paths` tells the dotnet command where to find the .NET SDK. Pointed at a folder in the repo, every `dotnet` command (build, restore, test, even `dotnet --version`) runs SDK code the repo supplied.' })
+      // High when the repo supplies that SDK: the folder is committed (for the repo root itself, an sdk/
+      // folder or a dotnet host), or the build writes into it. Otherwise the folder is one `dotnet` would
+      // fill from Microsoft's installer (dotnet/aspnetcore, runtime, sdk and aspire all list ".dotnet"),
+      // which is worth knowing but no attack (review round 3, false positives).
+      const live = sdkPaths.filter(s => s.rel === rel && s.folder !== undefined).some(s =>
+        (s.folder === '' ? dirs.has('sdk') || byFold.has('dotnet') || byFold.has('dotnet.exe') : dirs.has(s.folder) || byFold.has(s.folder))) || repo.sdkPathWritten === true
+      findings.add({ id: 'DOTNET-SDK-PATH', severity: live ? 'high' : 'low', file: rel, evidence: paths.slice(0, 4).join(', ').slice(0, 200),
+        title: live ? 'global.json makes `dotnet` load the .NET SDK from files this repo supplies' : 'global.json lets `dotnet` look for the .NET SDK in other folders',
+        detail: live
+          ? '`sdk.paths` tells the dotnet command where to find the .NET SDK. It points at a folder this repo commits or its build writes, so every `dotnet` command (build, restore, test, even `dotnet --version`) runs SDK code the repo supplied.'
+          : '`sdk.paths` tells the dotnet command where to find the .NET SDK. The folders it lists aren\'t in this repo, so `dotnet` uses an SDK installed there by you or Microsoft\'s installer scripts, or the normal one. If anything later puts files there (a script in the repo, say), `dotnet` would run them.' })
     }
   }
   for (const s of sdks) {

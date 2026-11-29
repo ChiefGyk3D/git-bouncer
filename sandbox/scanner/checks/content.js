@@ -450,11 +450,13 @@ function patternChecks(rel, text, ext, base, kind, findings, committed = () => f
   }
 
   // MSBuild runs targets on every build (the fake .NET take-home tests).
-  if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask)\b/i.test(text)) {
+  // Build events count too: PreBuildEvent/PostBuildEvent properties, and C++ projects' item-metadata
+  // events and CustomBuild commands (the 2021 ZINC .vcxproj ran a DLL from its PreBuildEvent).
+  if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|CustomBuildStep|CustomBuild)\b/i.test(text)) {
     const { severity, localBinary } = msbuildExecSeverity(text, { rel, committed })
     findings.add({
       id: 'MSBUILD-EXEC', severity, file: rel,
-      evidence: (text.match(/<\s*(Exec|UsingTask)\b[^>]{0,160}/i) || [''])[0],
+      evidence: (text.match(/<\s*(Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|CustomBuildStep|CustomBuild)\b[^>]{0,160}/i) || [''])[0],
       title: localBinary ? 'Build file runs a committed program on every build' : 'Build file runs commands or loads custom tasks',
       detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`, and in the design-time builds Visual Studio, Rider and VS Code\'s C# Dev Kit run as soon as the project is opened. The fake .NET take-home repos ran a DLL after every build this way.',
     })

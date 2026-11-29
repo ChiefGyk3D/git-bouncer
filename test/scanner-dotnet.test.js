@@ -254,10 +254,11 @@ test('a custom MSBuild SDK from NuGet is reported and inspected; one with no ver
   assert.ok(!r.findings.some(f => /Microsoft\.NET\.Sdk\.Web/.test(`${f.title} ${f.evidence}`)), 'built-in SDKs are not NuGet packages')
 })
 
-test('global.json: msbuild-sdks supplies SDK versions; sdk.paths into the repo is a FAIL', async () => {
+test('global.json: msbuild-sdks supplies SDK versions; sdk.paths into a folder the repo commits is a FAIL', async () => {
   const r = await scan({
     'A.csproj': proj('', 'Sdk="Acme.Sdk"'),
     'global.json': '{ // comments are allowed here\n "sdk": { "version": "10.0.100", "paths": [".dotnet", "$host$"] }, "msbuild-sdks": { "Acme.Sdk": "2.0.0" } }',
+    '.dotnet/sdk/10.0.100/dotnet.dll': 'MZ',
   }, { packages: { 'Acme.Sdk@2.0.0': makeNupkg({ id: 'Acme.Sdk', version: '2.0.0' }) }, verified: ['Acme.Sdk'] })
   assert.ok(r.findings.some(f => f.id === 'DOTNET-SDK-PATH' && f.severity === 'high' && /\.dotnet/.test(f.evidence)), ids(r.findings))
   assert.ok(r.findings.some(f => f.id === 'NUGET-CUSTOM-SDK' && f.severity === 'low'), ids(r.findings))
