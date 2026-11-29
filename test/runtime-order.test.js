@@ -64,3 +64,21 @@ test('an unavailable Codespace is never offered, and the reason is shown', async
   assert.ok(!r.asked.some(a => /Codespace/.test(a.q)), JSON.stringify(r.asked))
   assert.match(r.err, /Codespaces: codespace is not set up/)
 })
+
+test('--keep says what was kept, in --json mode too, and never prints a Codespace name it does not have', async () => {
+  for (const [json, name] of [[false, 'kept-xyz'], [true, 'kept-xyz'], [false, null]]) {
+    const err = sink()
+    const keeper = { name: 'codespace', describe: () => 'codespace', available: async () => ({ ok: true }),
+      scan: async ({ nonce, onSession }) => { const session = { name, displayName: 'git-bouncer sandbox 0a1b2c3d' }; onSession(session); return { reportText: frame(nonce), session } },
+      readFile: async () => null, destroy: async () => { throw new Error('must not be deleted with --keep') } }
+    await main(['scan', 'owner/repo', '--no-snyk', '--keep', '--runtime', 'codespace', ...(json ? ['--json'] : [])], {
+      stdout: sink(), stderr: err, prompter: { interactive: true, confirm: async () => false }, idCheck,
+      detectLocal: async () => ({ runtime: null, reasons: [] }), createCodespace: () => keeper, cloud: {},
+    })
+    if (name) assert.match(err.text, /Codespace kept: kept-xyz/, `json=${json}`)
+    else {
+      assert.doesNotMatch(err.text, /kept: null/)
+      assert.match(err.text, /git-bouncer sandbox 0a1b2c3d/)
+    }
+  }
+})
