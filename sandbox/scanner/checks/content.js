@@ -280,6 +280,16 @@ const NET_USE = /\b(https?\.(get|request)\s*\(|fetch\s*\(|axios\b|XMLHttpRequest
 const HOME_SECRETS = /(os\.homedir|process\.env\.(HOME|USERPROFILE)|~\/\.ssh|\.npmrc|\.gitconfig|\.aws\/credentials|id_rsa|id_ed25519|\.config\/gh)/
 export const CONFIG_FILE = /^(next|vite|vitest|tailwind|postcss|webpack|rollup|babel|jest|nuxt|svelte|astro|eslint|tsup|esbuild|metro|hardhat|prettier|playwright|cypress|docusaurus|remix|quasar|gatsby-(config|node)|karma\.conf|gulpfile|gruntfile)(\.config)?\.(c|m)?(j|t)s$|^\.(eslintrc|prettierrc|babelrc|mocharc|lintstagedrc)\.(c|m)?js$/i
 
+/**
+ * Does a .pth file have a line Python's site module executes? Python decodes it with a BOM allowed and
+ * splits it with str.splitlines(), which also breaks lines at \v, \f, \x1c-\x1e, \x85, U+2028 and U+2029.
+ * Line by line, so it stays linear however the file is padded.
+ */
+function pthRunsImport(text) {
+  for (const line of text.replace(/^\uFEFF/, '').split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/)) if (/^[ \t]*import[ \t]/.test(line)) return true
+  return false
+}
+
 function patternChecks(rel, text, ext, base, kind, findings) {
   const isScript = SCRIPT_EXT.has(ext)
   const lines = text.split('\n')
@@ -369,7 +379,7 @@ function patternChecks(rel, text, ext, base, kind, findings) {
       }
     }
   }
-  if (ext === 'pth' && /^[ \t]*import[ \t]/m.test(text)) {
+  if (ext === 'pth' && pthRunsImport(text)) {
     findings.add({ id: 'PY-PTH-EXEC', severity: 'medium', file: rel, title: '.pth file with an import line',
       detail: 'Lines in .pth files that start with "import" run every time Python starts, once the file is installed into site-packages.' })
   }
@@ -425,8 +435,14 @@ function binaryChecks(rel, buf, ext, findings) {
 }
 
 // Files that editors, AI agents and package managers read and act on by themselves, by folded path.
-const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules|windsurfrules)$|^\.github\/copilot-instructions\.md$|\.pth$|^\.(vscode|devcontainer|claude|cursor|gemini|roo|husky)\/|^\.(mcp|devcontainer)\.json$|\.code-workspace$|(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pnpmfile\.c?m?js|bunfig\.toml|binding\.gyp)$/
-const actsOn = rel => ACTS_ON.test(foldPath(rel))
+const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules|windsurfrules)$|^\.github\/copilot-instructions\.md$|\.pth$|^\.(vscode|devcontainer|claude|cursor|gemini|roo|husky)\/|^\.(mcp|devcontainer)\.json$|\.code-workspace$|(^|\/)(package\.json|\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pnpmfile\.c?m?js|bunfig\.toml|binding\.gyp)$/
+// (Lockfiles aren't listed: the dependency checks read them in full, up to 64 MiB, and report larger ones.
+// Images and fonts in these folders are what they say they are, which the file-type checks verify.)
+const actsOn = rel => {
+  const folded = foldPath(rel)
+  const ext = path.posix.extname(folded).slice(1)
+  return ACTS_ON.test(folded) && !MAGIC[ext] && !FONT_EXT.has(ext)
+}
 
 /**
  * List files, highest-risk first: auto-run and config locations, then code, then everything else.

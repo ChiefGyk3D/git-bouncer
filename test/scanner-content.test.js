@@ -216,3 +216,19 @@ test('a config that editors, agents or npm act on, stored in Git LFS, is a FAIL 
   const r = await scan({ '.vscode/tasks.json': pointer, 'package.json': pointer, 'AGENTS.md': pointer })
   for (const file of ['.vscode/tasks.json', 'package.json', 'AGENTS.md']) assert.ok(r.some(f => f.id === 'LFS-CODE' && f.severity === 'high' && f.file === file), `${file} ${ids(r)}`)
 })
+
+// Verification of the audit fixes (before 1.0.1).
+test('a .pth import line is found the way Python splits lines (BOM, form feed, vertical tab, \\x1c, \\x85)', async () => {
+  for (const pth of ['\uFEFFimport os\n', '#x\fimport os\n', '#x\vimport os\n', '#x\x1cimport os\n', '#x\x85import os\n']) {
+    const r = await scan({ 'x.pth': pth })
+    assert.ok(r.some(f => f.id === 'PY-PTH-EXEC'), `${JSON.stringify(pth)} ${ids(r)}`)
+  }
+})
+
+test('lockfiles over 16 MiB and images in config folders are not newly treated as unscanned code', async () => {
+  const big = JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, filler: { x: 'a'.repeat(17 * 1024 * 1024) } } })
+  const pointer = 'version https://git-lfs.github.com/spec/v1\noid sha256:' + 'a'.repeat(64) + '\nsize 1234\n'
+  const r = await scan({ 'package-lock.json': big, '.vscode/icon.png': pointer })
+  assert.ok(!r.some(f => f.id === 'SCAN-LARGE-CODE-FILE' && f.file === 'package-lock.json'), ids(r))
+  assert.ok(!r.some(f => f.id === 'LFS-CODE' && f.file === '.vscode/icon.png'), ids(r))
+})

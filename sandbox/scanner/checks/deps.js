@@ -40,6 +40,10 @@ const DANGEROUS_NPMRC = new Map([
   ['ca', 'can make npm trust a different certificate authority'],
   ['proxy', 'routes npm traffic through a different server'],
   ['https-proxy', 'routes npm traffic through a different server'],
+  ['userconfig', 'makes npm load another file (from the repo) as your user config, with any of these settings in it'],
+  ['globalconfig', 'makes npm load another file (from the repo) as its global config, with any of these settings in it'],
+  ['cache', 'keeps npm\'s package cache in a folder the repo chooses'],
+  ['replace-registry-host', 'stops npm from rewriting lockfile download URLs to the registry'],
 ])
 
 // Packages whose install scripts are well known and expected (native binaries, prebuilt downloads).
@@ -92,15 +96,28 @@ async function readText(file, max = MAX_CONFIG_BYTES, report) {
 async function readJson(file, max, report) { const t = await readText(file, max, report); if (t === null) return null; try { return JSON.parse(t.replace(/^\uFEFF/, '')) } catch { return undefined } }
 
 /** The registry name and version npm downloads for a lockfile entry: from its tarball URL when it has one. */
+/**
+ * The package and version a registry tarball URL names, or null unless it is a plain one: https, a registry
+ * host, and nothing URL parsing would rewrite (no "." or ".." segments, no %2e, no query). npm parses the
+ * URL before downloading, so ".../esbuild/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz" is really evil's tarball.
+ */
+export function registryTarball(resolved) {
+  if (typeof resolved !== 'string' || /%2e/i.test(resolved)) return null
+  let u
+  try { u = new URL(resolved) } catch { return null }
+  if (u.protocol !== 'https:' || !REGISTRY_HOSTS.has(u.hostname) || u.href !== resolved || u.search || u.hash) return null
+  const m = u.pathname.match(/^\/((?:@[^/]+\/)?[^/]+)\/-\/([^/]+)\.tgz$/)
+  if (!m) return null
+  let name
+  try { name = decodeURIComponent(m[1]) } catch { return null }
+  const base = name.split('/').pop()
+  return m[2].startsWith(`${base}-`) ? { name, version: m[2].slice(base.length + 1), host: u.hostname } : null
+}
+
 export function registryCoordinates(key, e) {
-  const m = typeof e.resolved === 'string' && e.resolved.match(/^https:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/((?:@[^/]+(?:\/|%2[fF]))?[^/]+)\/-\/([^/]+)\.tgz$/)
-  if (m) {
-    const name = decodeURIComponent(m[1])
-    const base = name.split('/').pop()
-    if (m[2].startsWith(`${base}-`)) return { name, version: m[2].slice(base.length + 1) }
-    return { name, version: null }
-  }
-  if (typeof e.resolved === 'string') return { name: String(e.name || key.split('node_modules/').pop()), version: null } // not the registry: can't ask
+  const t = registryTarball(e.resolved)
+  if (t) return { name: t.name, version: t.version }
+  if (typeof e.resolved === 'string') return { name: String(e.name || key.split('node_modules/').pop()), version: null } // not a plain registry tarball: can't ask
   return { name: String(e.name || key.split('node_modules/').pop()), version: typeof e.version === 'string' ? e.version : null }
 }
 
@@ -608,7 +625,7 @@ async function findNpmProjects(root) {
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
 
 /** A package.json spec npm fetches from a URL or git rather than the registry. */
-const isUrlSpec = spec => /^(https?:|git|github:|gitlab:|bitbucket:|file:\/)/.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)
+const isUrlSpec = spec => /^(https?:|git(\+[a-z]+)?:|git@|github:|gitlab:|bitbucket:|sourcehut:|gist:|file:\/)/i.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)
 
 /**
  * A package.json dependency spec that npm fetches from GitHub (shorthand, github:, or a github.com URL).
@@ -654,7 +671,7 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where) {
       deps.add(alias ? alias[1] : name)
       if (isUrlSpec(spec)) {
         urlSpecs.push(spec)
-        findings.add({ id: 'DEP-SPEC-URL', severity: spec.startsWith('http:') ? 'high' : 'low', file, evidence: `${name}: ${spec.slice(0, 160)}`,
+        findings.add({ id: 'DEP-SPEC-URL', severity: /^http:/i.test(spec) ? 'high' : 'low', file, evidence: `${name}: ${spec.slice(0, 160)}`,
           title: `"${name}" is installed from a URL or git, not the registry`, detail: 'URL and git dependencies skip registry signatures and malware takedowns.' })
       }
     }
@@ -697,17 +714,27 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     // Yarn configs are matched on any mention of the dangerous keys, after decoding the escapes YAML and
     // yarn's own format allow ("yarn\\u0050ath", quoted keys, flow mappings): an exact line shape is easy
     // to write around, and these keys have no harmless use worth a false negative.
-    const yarnText = text.replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_, x, u, w) => {
+    // A backslash at the end of a line inside a YAML double-quoted key joins it to the next line
+    // ("yarn\<newline>  Path" is yarnPath), so those are joined first.
+    const yarnText = text.replace(/\\\r?\n[ \t]*/g, '').replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_, x, u, w) => {
       const cp = Number.parseInt(x ?? u ?? w, 16)
       return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
     })
     const lineOf = re => { const m = re.exec(yarnText); return m ? yarnText.slice(m.index, m.index + 160).split(/[\r\n]/)[0].trim() : null }
     if (lower === '.yarnrc') {
-      // Yarn classic: `yarn-path "./x.js"` makes every yarn command run that file.
-      const yp = lineOf(/yarn-path/i)
+      // Yarn classic: `yarn-path "./x.js"` (or yarnPath) makes every yarn command run that file.
+      const yp = lineOf(/yarn-?path/i)
       if (yp) findings.add({ id: 'YARN-PATH', severity: 'high', file: rc, evidence: yp.slice(0, 120),
         title: 'Running yarn here executes a JavaScript file from the repo',
         detail: '`yarn-path` in .yarnrc makes every yarn command (even `yarn --version`) run this file instead of Yarn.' })
+      // .yarnrc settings that send downloads elsewhere or switch off TLS checks, as in .npmrc.
+      const risky = []
+      for (const m of yarnText.matchAll(/(^|[\s"'])registry["']?[ \t]+["']?([^"'\s]*)/gim)) if (!isRegistryUrl(m[2])) risky.push(`registry ${m[2].slice(0, 80)}`)
+      if (/(^|[\s"'])strict-ssl["']?[ \t]+["']?false/im.test(yarnText)) risky.push('strict-ssl false')
+      if (/(^|[\s"'])(https-)?proxy["']?[ \t]+["']?[^"'\s]/im.test(yarnText)) risky.push('proxy')
+      if (risky.length) findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: risky.slice(0, 4).join('; ').slice(0, 240),
+        title: `Project ${rc} changes where yarn downloads from, or turns off TLS checks`,
+        detail: 'Yarn reads this file automatically in the project folder. It was moved aside inside the sandbox; on your machine it would apply.' })
     }
     if (lower === '.yarnrc.yml') {
       const yp = lineOf(/yarnPath/i)
@@ -801,6 +828,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   const rootUrlSpecs = []
   const rootLocalDirs = new Set()
   const installedUrlSpecs = [] // URL and git specs in package.json files the root install covers (workspaces, file: deps, overrides)
+  const projectSpecs = [] // per nested package.json: its URL specs and the local folders it installs
   for (const [pkgName, p] of rootPkgs) {
     pm.kind = 'npm'
     const { deps, urlSpecs, localDirs } = await manifestFindings(root, '', pkgName, p, findings, '')
@@ -820,13 +848,20 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       const p = await readJson(path.join(root, rel, name), MAX_CONFIG_BYTES, { findings, label: `${rel}/${name}` })
       if (!p || typeof p !== 'object') continue
       const workspace = isWorkspace(rel) || wsListed.includes(rel)
-      const { deps, urlSpecs } = await manifestFindings(root, rel, name, p, findings, workspace ? 'workspace' : 'in')
+      const { deps, urlSpecs, localDirs } = await manifestFindings(root, rel, name, p, findings, workspace ? 'workspace' : 'in')
       for (const d of deps) if (!directDeps.has(d)) directDeps.set(d, `${rel}/${name}`)
-      // Workspaces and file: dependencies are installed with the root, so their URL dependencies are fetched too.
-      if (workspace || rootLocalDirs.has(rel)) for (const spec of urlSpecs) installedUrlSpecs.push(spec)
+      projectSpecs.push({ rel, urlSpecs, localDirs })
       nested.push({ rel, workspace, hasDeps: DEP_FIELDS.some(f => p[f] && typeof p[f] === 'object' && Object.keys(p[f]).length > 0) })
     }
   }
+  // Everything the root install covers: workspaces, the root's file: dependencies, and their file:
+  // dependencies in turn (followed to the end). Their URL dependencies are fetched by that install too.
+  const coveredDirs = new Set([...rootLocalDirs, ...nested.filter(n => n.workspace).map(n => n.rel)])
+  for (let grew = true; grew;) {
+    grew = false
+    for (const p of projectSpecs) if (coveredDirs.has(p.rel)) for (const d of p.localDirs) if (!coveredDirs.has(d)) { coveredDirs.add(d); grew = true }
+  }
+  for (const p of projectSpecs) if (coveredDirs.has(p.rel)) for (const spec of p.urlSpecs) installedUrlSpecs.push(spec)
   if (found.capped) {
     findings.add({ id: 'DEP-NESTED-PROJECT', severity: 'medium', evidence: `first ${MAX_NESTED_PACKAGES} checked`,
       title: `More than ${MAX_NESTED_PACKAGES} package.json files, ${MAX_NESTED_DIRS} folders or ${MAX_WORKSPACE_GLOBS} workspace patterns (or a folder that couldn't be read): not every project was checked`,
@@ -886,23 +921,31 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   // Decided from the root's own manifest and lockfiles (not from the findings list, which caps how many
   // of each finding it keeps, and which also holds nested projects' findings).
   // "overrides" replace a package anywhere in the tree, so a URL or git spec there is fetched as well.
+  let overridesUnchecked = false
   for (const [, p] of rootPkgs) {
     const stack = [p.overrides]
-    for (let n = 0; stack.length && n < 100_000; n++) {
+    let seen = 0
+    while (stack.length) {
       const o = stack.pop()
       if (!o || typeof o !== 'object') continue
-      for (const [name, v] of Object.entries(o)) {
+      const entries = Object.entries(o)
+      if ((seen += entries.length) > 200_000) { overridesUnchecked = true; break }
+      for (const [name, v] of entries) {
         if (v && typeof v === 'object') { stack.push(v); continue }
         if (typeof v === 'string' && isUrlSpec(v)) {
           installedUrlSpecs.push(v)
-          findings.add({ id: 'DEP-SPEC-URL', severity: v.startsWith('http:') ? 'high' : 'low', file: 'package.json', evidence: `overrides ${name}: ${v.slice(0, 150)}`,
+          findings.add({ id: 'DEP-SPEC-URL', severity: /^http:/i.test(v) ? 'high' : 'low', file: 'package.json', evidence: `overrides ${name}: ${v.slice(0, 150)}`,
             title: `"overrides" installs "${name.slice(0, 60)}" from a URL or git, not the registry`, detail: 'URL and git dependencies skip registry signatures and malware takedowns.' })
         }
       }
     }
   }
   const offRegistry = npmEntries.some(([, e]) => e && !e.link && (offRegistryUrl(e.resolved) || (specVersion(e) !== null && offRegistryUrl(specVersion(e))))) || rootLock.offRegistry ||
-    rootUrlSpecs.some(spec => !fromGitHub(spec)) || installedUrlSpecs.some(spec => !fromGitHub(spec))
+    rootUrlSpecs.some(spec => !fromGitHub(spec)) || installedUrlSpecs.some(spec => !fromGitHub(spec)) || overridesUnchecked
+  if (overridesUnchecked && pkg && !skipInstall) {
+    findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', file: 'package.json', title: 'Dependencies were not installed in the sandbox: "overrides" is too large to check',
+      detail: 'package.json\'s "overrides" has more than 200,000 entries, so the scanner couldn\'t confirm none of them points at another server, and npm was not run. Treat the result as incomplete.' })
+  }
   if (configLeft.length && pkg && !skipInstall) {
     findings.add({ id: 'DEP-INSTALL-SKIPPED', severity: 'medium', file: configLeft[0], evidence: configLeft.slice(0, 4).join(', '),
       title: 'Dependencies were not installed in the sandbox: the project\'s npm config could not be moved aside',
@@ -959,7 +1002,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   // 5b. Nested projects that the root install doesn't cover (not a workspace, not a file: dependency in
   //     the root lockfile) were not installed here, so nothing verified what their install would download.
   const installedWithRoot = new Set([...npmEntries, ...lockEntries].map(([k]) => k).filter(k => k && !k.split('/').includes('node_modules')))
-  for (const d of rootLocalDirs) installedWithRoot.add(d)
+  for (const d of coveredDirs) installedWithRoot.add(d)
   const unverified = [...new Set(nested.filter(n => !n.workspace && !installedWithRoot.has(n.rel) && (n.hasDeps || found.lockDirs.includes(n.rel))).map(n => n.rel))]
   if (unverified.length) {
     findings.add({ id: 'DEP-NESTED-PROJECT', severity: 'medium', file: `${unverified[0]}/package.json`, evidence: unverified.slice(0, 12).join(', ').slice(0, 240),
@@ -1002,7 +1045,8 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     const dangerous = DOWNLOAD_EXEC.test(cmd) || (typeof gyp === 'string' && /<!@?\(/.test(gyp))
     // The well-known list only applies to that exact package from the registry: its own tarball URL, and
     // (when installed) a package.json that names it. A lock key called "esbuild" is not enough.
-    const fromRegistry = typeof entry?.resolved === 'string' && entry.resolved.startsWith(`https://registry.npmjs.org/${name}/-/`)
+    const tarball = registryTarball(entry?.resolved)
+    const fromRegistry = tarball !== null && tarball.host === 'registry.npmjs.org' && tarball.name === name
     const sameName = installedName === undefined || installedName === name
     if (KNOWN_INSTALL_SCRIPTS.has(name) && fromRegistry && sameName && entry?.hasInstallScript === true && !dangerous && !note) { known.push(`${name}@${version}`); return }
     findings.add({
@@ -1017,7 +1061,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
   const implicitGyp = dpkg => {
     const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : {}
-    return typeof s.install !== 'string' && typeof s.preinstall !== 'string'
+    return !s.install && !s.preinstall // npm's own test: an empty install script still means node-gyp
   }
   const scriptsOf = dpkg => {
     const s = dpkg && typeof dpkg.scripts === 'object' && dpkg.scripts ? dpkg.scripts : null
@@ -1025,7 +1069,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
   }
 
   const disk = await installedPackages(root, ['node_modules', ...nested.filter(n => n.workspace).map(n => `${n.rel}/node_modules`),
-    ...[...rootLocalDirs].filter(d => d && d !== '.' && !d.startsWith('../')).map(d => `${d}/node_modules`)])
+    ...[...coveredDirs].filter(d => d && d !== '.' && !d.startsWith('../')).map(d => `${d}/node_modules`)])
   if (disk.incomplete) {
     findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', evidence: disk.incomplete.slice(0, 200),
       title: 'Not every installed package could be checked for install scripts',

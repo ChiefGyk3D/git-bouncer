@@ -116,7 +116,10 @@ export function lockfileNotRegistryOnly(text) {
   if (!lock || typeof lock !== 'object' || Array.isArray(lock)) return 'its lockfile has an unexpected format'
   // npm also takes a download location from "version" when it holds a URL or git spec instead of a
   // version number, so a registry "resolved" alone proves nothing: the version must be a plain one too.
-  const fromRegistry = p => typeof p.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) &&
+  // The URL must also be one that URL parsing leaves alone: npm parses it before downloading, and
+  // ".../esbuild/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz" is really another package's tarball.
+  const plainUrl = u => { try { return new URL(u).href === u && !/%2e/i.test(u) } catch { return false } }
+  const fromRegistry = p => typeof p.resolved === 'string' && /^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) && plainUrl(p.resolved) &&
     typeof p.integrity === 'string' && /^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity) &&
     typeof p.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(p.version)
   // A relative path that stays inside the repo (workspace folders, links to them).

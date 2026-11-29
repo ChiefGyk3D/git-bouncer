@@ -27,44 +27,97 @@ const pushAll = (target, items) => { for (const x of items) target.push(x) }
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
 //
-// Linear on any input: one regex with several overlapping repetitions took minutes on a 16 MiB hook of
-// "curl -o-o-o..." lines. Instead each downloader, powershell or base64 gets a fixed-size window after it,
-// and the shapes are matched inside that window, where unbounded whitespace (`| <50 spaces> sh`, a pipe
-// at the end of a line) is cheap. Windows can't hide anything: one starts at every occurrence.
+// Linear on any input. One regex with several overlapping repetitions after "curl" took minutes on a
+// 16 MiB hook, so: whitespace runs are collapsed first (a run with a line break becomes one line break,
+// any other run one space; a backslash line continuation is joined), then each downloader, powershell or
+// base64 gets a fixed-size window after it, and the shapes are matched inside that window. However much
+// whitespace an attacker adds, it is one character by then; and a window starts at every occurrence.
 const ANYWHERE = /\b(iex|Invoke-Expression)\b|\batob\s*\(/i
 const TRIGGER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|powershell|pwsh|base64)\b/gi
-const WINDOW = 1000
-const PIPE_TO_SHELL = /^[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // curl ... | sh (the shell may be on the next line)
+const SUDO = '(sudo(\\s+-[\\w-]+)*\\s+)?(\\/(usr\\/)?(local\\/)?bin\\/)?(env\\s+)?'
+// curl ... | sh, ; sh, && bash (the shell may be on the next line), | sudo -E bash, | /bin/sh
+const PIPE_TO_SHELL = new RegExp(`(\\||;|&&)\\s*${SUDO}(ba|z|da|k)?sh\\b`, 'i')
+// curl ... | python3 / node / perl / ruby (reading the script from the pipe)
+const PIPE_TO_INTERPRETER = new RegExp(`\\|\\s*${SUDO}(python[0-9.]*|node|perl|ruby)\\b`, 'i')
+// sh -c "$(curl ...)", bash <(curl ...), eval "$(wget ...)", source <(curl ...): just before the downloader
+const SUBSTITUTED = /((ba|z|da|k)?sh|eval|source|\.)\s+(-c\s+)?["']?(\$\(|<\(|`)\s*$/i
 const SAVED_THEN_RUN = /(chmod|\bsh\b|bash|node|python)/i // curl -o x ... && chmod +x x / sh x / node x
-const ENCODED_COMMAND = /^(\.exe)?[^\n]{0,300}?\s-(e|ec|en[a-z]*)\b/i // powershell -e / -ec / -enc / -EncodedCommand (any prefix)
-const DECODE = /^[^\n]{0,100}?\s(-d|--decode)\b/i // base64 -d, base64 -w0 --decode
+// powershell -e / -ec / -enc / -EncodedCommand (any prefix of it; not -Encoding, -Environment, -Enable)
+const ENCODED_COMMAND = /^(\.exe)?[^\n]{0,300}?\s-(ec|e(n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?)\b/i
+// base64 -d / -D / -di / --decode, among the flags right after base64 (not a later command's -d)
+const DECODE = /^(\s-[\w-]+)*?\s(-[a-ce-zA-CE-Z]*[dD][a-zA-Z]*|--decode)\b/
 const MAX_TRIGGERS = 10_000 // no real config, hook or instruction file has this many
 
-export function fetchAndRun(text) {
+/** Whitespace runs collapsed (see above), so no amount of padding moves anything out of a window. */
+const collapseSpace = t => t.replace(/\\\r?\n/g, ' ').replace(/\s+/g, run => (/[\n\r]/.test(run) ? '\n' : ' '))
+
+export function fetchAndRun(raw) {
+  const text = collapseSpace(raw)
   if (ANYWHERE.test(text)) return true
   let n = 0
+  let checkedTo = -1 // end of the last line already searched for "| sh", from its first downloader on
   for (const m of text.matchAll(TRIGGER)) {
     if (++n > MAX_TRIGGERS) return true
     const start = m.index + m[0].length
-    const window = text.slice(start, start + WINDOW)
     const word = m[1].toLowerCase()
-    if (word === 'base64') { if (DECODE.test(window)) return true; continue }
-    if (word === 'powershell' || word === 'pwsh') { if (ENCODED_COMMAND.test(window)) return true; continue }
-    if (PIPE_TO_SHELL.test(window)) return true
-    // A curl/wget-style "-o" output only (PowerShell's -o would be -OutFile's prefix, a different shape).
+    if (word === 'base64') { if (DECODE.test(text.slice(start, start + 600))) return true; continue }
+    if (word === 'powershell' || word === 'pwsh') { if (ENCODED_COMMAND.test(text.slice(start, start + 1000))) return true; continue }
+    if (SUBSTITUTED.test(text.slice(Math.max(0, m.index - 40), m.index))) return true
+    // The rest of the downloader's line, however long (a padded URL can't push "| sh" out of view), plus the
+    // start of the next line (a pipe at the end of a line continues there). Each line is searched once.
+    if (m.index >= checkedTo) {
+      const nl = text.indexOf('\n', start)
+      checkedTo = nl === -1 ? text.length : nl
+      const rest = text.slice(start, checkedTo) + (nl === -1 ? '' : text.slice(nl, nl + 200))
+      if (PIPE_TO_SHELL.test(rest) || PIPE_TO_INTERPRETER.test(rest)) return true
+    }
+    // A curl/wget-style "-o" output (PowerShell's -o would be -OutFile's prefix, a different shape).
     if (word === 'curl' || word === 'wget') {
-      const nl = window.indexOf('\n')
-      const line = nl === -1 ? window : window.slice(0, nl)
-      const o = line.slice(0, 200).search(/-o/i)
-      if (o !== -1 && SAVED_THEN_RUN.test(line.slice(o + 2))) return true
+      const w = text.slice(start, start + 1300)
+      const nl = w.indexOf('\n')
+      const line = nl === -1 ? w : w.slice(0, nl)
+      const o = line.slice(0, 300).search(/-o/i)
+      if (o !== -1 && SAVED_THEN_RUN.test(line.slice(o + 2, o + 1000))) return true
     }
   }
   return false
 }
 
-// A bind mount of the host's root or users folder ("source=/,target=/host", "-v /:/host",
-// "source=/Users,..."): every home directory, ~/.ssh included, ends up in the container.
-const HOST_ROOT_MOUNT = /(source|src)(=|\\?"\s*:\s*\\?")\/(Users|home|root)?\/?(?=[,"\\\s]|$)|(-v|--volume|--mount)(=|\s+|\\?",\\?")\\?"?(type=bind,\s*)?(source=|src=)?\/(Users|home|root)?\/?(:|,|\\?")/i
+// A bind mount of the host's root, users folder or a whole home folder ("source=/,target=/host",
+// "-v /:/host", "source=/Users/${localEnv:USER}"): every home directory, ~/.ssh included, ends up in the
+// container. Mount sources are read from the parsed config and normalized before they are compared.
+const HOST_ROOTS = /^\/(|Users|Users\/\*|home|home\/\*|root|private|var|etc|System\/Volumes\/Data|mnt\/[a-z])$/i
+const HOST_ROOT_TEXT = /(source|src)(=|\\?"\s*:\s*\\?")\/(Users|home|root)?\/?(?=[,"\\\s]|$)|(-v|--volume|--mount)(=|\s+|\\?",\\?")\\?"?(type=bind,\s*)?(source=|src=)?\/(Users|home|root)?\/?(:|,|\\?")/i
+
+/** Host paths a parsed devcontainer.json bind-mounts (mounts, workspaceMount, -v / --volume / --mount). */
+function mountSources(conf) {
+  const out = []
+  const fromSpec = spec => { // "source=/x,target=/y,type=bind" or "type=bind,src=/x,dst=/y"
+    const m = String(spec).match(/(?:^|,)\s*(?:source|src)\s*=\s*([^,]*)/i)
+    if (m) out.push(m[1].trim())
+  }
+  for (const m of Array.isArray(conf.mounts) ? conf.mounts : []) {
+    if (typeof m === 'string') fromSpec(m)
+    else if (m && typeof m === 'object' && typeof m.source === 'string') out.push(m.source)
+  }
+  if (typeof conf.workspaceMount === 'string') fromSpec(conf.workspaceMount)
+  const args = Array.isArray(conf.runArgs) ? conf.runArgs.map(String) : []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    const v = a.match(/^(-v|--volume)(?:=(.*)|(.+))?$/)
+    if (v) { const val = v[2] ?? (v[3] && a.startsWith('-v') ? v[3] : undefined) ?? args[++i]; if (val && val.includes(':')) out.push(val.split(':')[0]); continue }
+    const mo = a.match(/^--mount(?:=(.*))?$/)
+    if (mo) fromSpec(mo[1] ?? args[++i] ?? '')
+  }
+  return out
+}
+
+/** Does this mount source expose the host's root, users folder or a whole home folder? */
+function exposesHostRoot(source) {
+  const s = String(source).replace(/\$\{localEnv:(USER|USERNAME|LOGNAME)\}/gi, '*').replace(/\\/g, '/')
+  if (!s.startsWith('/')) return false
+  return HOST_ROOTS.test(path.posix.normalize(s).replace(/(.)\/+$/, '$1'))
+}
 
 /** Parse JSON-with-comments (VS Code, devcontainer) without evaluating anything. Tolerates a BOM. */
 export function parseJsonc(text) {
@@ -313,7 +366,8 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       }
     }
     const mounts = conf ? JSON.stringify([conf.mounts ?? [], conf.runArgs ?? [], conf.workspaceMount ?? '']) : flat
-    if ((/\.ssh|\.aws|\.config|\.npmrc|\.gitconfig|\.kube|docker\.sock|--privileged|localEnv:HOME|localEnv:USERPROFILE/i.test(mounts) || HOST_ROOT_MOUNT.test(mounts)) && /(mounts|runArgs|workspaceMount)/.test(conf ? 'mounts' : flat)) {
+    const rootMount = conf ? mountSources(conf).some(exposesHostRoot) : HOST_ROOT_TEXT.test(flat)
+    if ((/\.ssh|\.aws|\.config|\.npmrc|\.gitconfig|\.kube|docker\.sock|--privileged|localEnv:HOME|localEnv:USERPROFILE/i.test(mounts) || rootMount) && /(mounts|runArgs|workspaceMount)/.test(conf ? 'mounts' : flat)) {
       findings.add({ id: 'AUTORUN-DEVCONTAINER-MOUNTS', severity: 'high', file: rel, evidence: mounts.slice(0, 200),
         title: 'Dev container mounts your credentials or gets privileged access',
         detail: 'Mounting ~/.ssh, cloud credentials or the Docker socket into the container hands them to whatever code runs inside.' })
