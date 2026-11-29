@@ -33,6 +33,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { addDotnetFloor, isXcodeProjectFile } from './dotnet-floor.js'
+import { fileBasedHeader, nameAndVersion, propertyOf } from './filebased.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
@@ -2333,6 +2334,8 @@ function reportGaps(findings, gaps) {
     detail: `Some NuGet packages or .NET files could not be checked: ${gaps.slice(0, 8).join('; ')}${gaps.length > 8 ? '; ...' : ''}. Treat the result as incomplete.`.slice(0, 1400) })
 }
 
+const HEADER_LINES_SHOWN = '2,000 lines or 64 KiB'
+
 // --- the phase -------------------------------------------------------------------------------------
 
 /**
@@ -2370,7 +2373,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     else if (base === 'dotnet-tools.json') byKind.tools.push(rel)
     else if (base === 'directory.build.rsp') byKind.rsp.push(rel)
   }
-  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length > 0
+  // .NET 10 file-based apps: a .cs file with `#:` directives (or `#!`) at the top is a project of its own
+  // (1.1.0 release audit). Its header is read here and turned into a virtual project below.
+  const apps = []
+  for (const rel of files) {
+    if (path.posix.extname(foldPath(rel)) !== '.cs') continue
+    const h = fileBasedHeader(path.join(root, rel))
+    if (h && (h.directives.length || h.capped)) apps.push({ rel, ...h })
+  }
+  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length + apps.length > 0
   // Never PASS a .NET repo (dotnet-floor.js): its own name check over this listing, plus `found`.
   addDotnetFloor(findings, files, { root, found })
   // Not a .NET repo. (A walk that hit its cap here is already SCAN-TRUNCATED from the content checks,
@@ -2458,6 +2469,42 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     }
   }
   repo.sdkPaths = sdkPaths
+  // Each file-based app's virtual project, built from its directives the way the SDK builds it: Microsoft.NET.Sdk
+  // (or its first #:sdk) with the app's folder as the project folder, so Directory.Build.* above it apply.
+  // #:package is a PackageReference, #:sdk an MSBuild SDK, #:property a property, #:project a
+  // ProjectReference: every rule for a project file then reads it (1.1.0 release audit).
+  for (const app of apps) {
+    if (app.capped) gaps.push(`${app.rel} starts with more directive and comment lines than git-bouncer reads (${HEADER_LINES_SHOWN}), so its file-based app directives may not all have been read`)
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    const sdkNames = []
+    const props = []
+    const items = []
+    for (const dir of app.directives) {
+      if (dir.kind === 'shebang') continue
+      if (dir.kind === 'sdk') {
+        const { name, version } = nameAndVersion(dir.value)
+        if (name) sdkNames.push(version ? `${name}/${version}` : name)
+      } else if (dir.kind === 'package') {
+        const { name, version } = nameAndVersion(dir.value)
+        if (name) items.push(`<PackageReference Include="${esc(name)}"${version === null ? '' : ` Version="${esc(version)}"`} />`)
+      } else if (dir.kind === 'property') {
+        const { name, value } = propertyOf(dir.value)
+        if (/^[A-Za-z_][\w.-]{0,200}$/.test(name)) props.push(`<${name}>${esc(value)}</${name}>`)
+        else gaps.push(`${app.rel}:${dir.line}: a #:property directive git-bouncer could not read (${dir.value.slice(0, 60)})`)
+      } else if (dir.kind === 'project') {
+        if (dir.value) items.push(`<ProjectReference Include="${esc(dir.value)}" />`)
+      } else gaps.push(`${app.rel}:${dir.line}: an unknown file-based app directive (#:${dir.kind}) git-bouncer does not check`)
+    }
+    const [mainSdk = 'Microsoft.NET.Sdk', ...moreSdks] = sdkNames
+    const xml = `<Project Sdk="${esc(mainSdk)}"><PropertyGroup>${props.join('')}</PropertyGroup><ItemGroup>${items.join('')}</ItemGroup>${
+      moreSdks.map(s => { const [n, v] = s.split('/'); return `<Sdk Name="${esc(n)}"${v ? ` Version="${esc(v)}"` : ''} />` }).join('')}</Project>`
+    // The app file itself is the project: its folder is MSBuildProjectDirectory, its name MSBuildProjectName.
+    const doc = makeDoc(app.rel, app.rel, Buffer.from(xml))
+    repo.loaded.set(app.rel, 'doc')
+    repo.docs.push(doc)
+    indexDoc(repo, doc)
+    projectSet.add(app.rel)
+  }
   repo.ex = loadWorld(repo, unique([...projectSet, ...byKind.imports]))
   const ex = repo.ex
   const analysis = analyzeWorld(repo, ex)

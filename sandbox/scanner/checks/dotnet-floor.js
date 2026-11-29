@@ -14,6 +14,7 @@ import { openSync, readSync, closeSync } from 'node:fs'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { DOTNET_FLOOR_ID } from '../findings.js'
+import { isFileBasedApp, scriptUsesNuget } from './filebased.js'
 
 export { DOTNET_FLOOR_ID }
 
@@ -51,6 +52,19 @@ export function isDotnetBuildInput(rel, abs) {
 }
 
 /**
+ * A .NET build input found by reading the file's start: a C# file-based app (`#:` or `#!` directives at the
+ * top: `dotnet run app.cs` builds it, and so does the C# extension for VS Code), or a C#/F# script that pulls
+ * NuGet packages (`#r "nuget: ..."`). 1.1.0 release audit: a lone Program.cs with `#:package` had no other
+ * trigger.
+ */
+export function isDotnetSourceInput(rel, abs) {
+  const ext = path.posix.extname(foldPath(String(rel)))
+  if (ext === '.cs') return isFileBasedApp(abs)
+  if (ext === '.csx' || ext === '.fsx') return scriptUsesNuget(abs)
+  return false
+}
+
+/**
  * Add DOTNET-BUILD-UNVERIFIED once, when any file is a .NET build input (or the caller already knows the
  * repo is a .NET one: `found`).
  * @param {{root?: string, found?: boolean}} [opts]  root: the repo folder (to read *.pbxproj headers)
@@ -60,6 +74,10 @@ export function addDotnetFloor(findings, files, { root, found = false } = {}) {
   const hits = []
   for (const rel of files) {
     if (isDotnetBuildInput(rel, root ? path.join(root, rel) : undefined)) { hits.push(rel); if (hits.length >= 4) break }
+  }
+  // No project, solution or NuGet file: a file-based app or a NuGet-pulling script is enough (read from disk).
+  if (!hits.length && root) {
+    for (const rel of files) if (isDotnetSourceInput(rel, path.join(root, rel))) { hits.push(rel); break }
   }
   if (!hits.length && !found) return false
   if (findings.has(DOTNET_FLOOR_ID)) return true
