@@ -13,10 +13,10 @@ test('shQuote makes any value a single inert shell word', () => {
   }
 })
 
-test('the scan command removes tokens and quotes every input', () => {
+test('the scan command starts from an empty environment and quotes every input', () => {
   const cmd = scanCommand({ url: 'https://github.com/a/b.git', ref: 'v1.0.0' })
   assert.ok(cmd.includes('--nonce-stdin') && !/[0-9a-f]{32}/.test(cmd), 'the nonce must not be on the command line')
-  for (const t of ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_CODESPACE_TOKEN']) assert.ok(cmd.includes(`-u ${t}`), t)
+  assert.ok(cmd.startsWith('env -i '), 'starts from an empty environment')
   assert.ok(cmd.includes("--url 'https://github.com/a/b.git'"))
   assert.ok(cmd.includes("--ref 'v1.0.0'"))
   assert.ok(cmd.includes('--osv-config "$HOME/bouncer/osv-scanner.toml"'))
@@ -67,4 +67,35 @@ test('a failed setup still reports the Codespace so it gets deleted', async () =
   await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), e => e.session?.name === 'crispy-space-xyz')
   await rt.destroy({ name: 'crispy-space-xyz' })
   assert.ok(calls.includes('codespace delete'))
+})
+
+test('the scanner starts from an empty environment: no Codespace token reaches it', () => {
+  const cmd = scanCommand({ url: 'https://github.com/a/b.git' })
+  assert.match(cmd, /^env -i PATH="\$PATH" HOME="\$HOME" LANG=C\.UTF-8 node /)
+  assert.ok(!/GITHUB_TOKEN|GH_TOKEN/.test(cmd))
+})
+
+test('stale git-bouncer Codespaces (ours, over two hours old) are swept; others are left alone', async () => {
+  const now = Date.parse('2026-11-29T12:00:00Z')
+  const list = [
+    { name: 'old-ours', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T08:00:00Z' },
+    { name: 'new-ours', displayName: 'git-bouncer sandbox', repository: 'ylove/git-bouncer', createdAt: '2026-11-29T11:30:00Z' },
+    { name: 'someone-elses', displayName: 'my work', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z' },
+    { name: 'same-name-other-repo', displayName: 'git-bouncer sandbox', repository: 'me/app', createdAt: '2026-11-01T08:00:00Z' },
+  ]
+  const deleted = []
+  const exec = async (cmd, args) => {
+    if (args[1] === 'list') return { code: 0, stdout: JSON.stringify(list), stderr: '' }
+    if (args[1] === 'delete') { deleted.push(args[args.indexOf('--codespace') + 1]); return { code: 0, stdout: '', stderr: '' } }
+    return { code: 0, stdout: '', stderr: '' }
+  }
+  assert.equal(await createCodespaceRuntime({ exec }).sweepStale(now), 1)
+  assert.deepEqual(deleted, ['old-ours'])
+})
+
+test('a Codespace that fails to delete is reported, with the command to delete it', async () => {
+  const logs = []
+  const rt = createCodespaceRuntime({ exec: async () => ({ code: 1, stdout: '', stderr: 'nope' }), onLog: s => logs.push(s) })
+  await assert.rejects(rt.destroy({ name: 'crispy-space-xyz' }))
+  assert.match(logs.join('\n'), /gh codespace delete --codespace crispy-space-xyz/)
 })

@@ -4,12 +4,18 @@
 // suspect repo would run that repo's devcontainer.json (postCreateCommand and friends) at creation
 // time, with a GitHub token in the environment. So it is created from git-bouncer's own repo, using
 // .devcontainer/sandbox/devcontainer.json (a pinned image with no lifecycle commands). The scanner is
-// copied in with `gh codespace cp` (literal paths, never --expand), tokens are removed from the
-// scanner's environment, and the Codespace is deleted afterwards.
+// copied in with `gh codespace cp` (literal paths, never --expand), the scanner starts from an empty
+// environment plus PATH and HOME (so the Codespace's GITHUB_TOKEN and friends never reach it; its child
+// processes get the scanner's own minimal environment as in the container), and the Codespace is deleted
+// afterwards. Codespaces left behind by a crashed or interrupted run are swept on the next run.
+//
+// Unlike the local runtimes, the scanner runs directly in the throwaway VM, not inside the hardened
+// container. Nothing from the scanned repo is executed there either; THREAT_MODEL.md (T9) says what that
+// VM holds and how it is kept from the scanner.
 //
 // Cost: it uses your account's Codespaces allowance (personal accounts get a free monthly quota).
 
-import { run } from '../proc.js'
+import { run, which } from '../proc.js'
 import { SANDBOX_DIR } from './container.js'
 
 // Same osv-scanner pins as sandbox/Dockerfile; a unit test keeps them in sync.
@@ -43,10 +49,14 @@ export function setupScript() {
   ].join('\n')
 }
 
-/** The nonce isn't in here: it goes in on stdin, so it never appears in a process listing. */
+/**
+ * The scan, as one shell command for `gh codespace ssh`. `env -i` starts the scanner with nothing but
+ * PATH, HOME and a locale: no GITHUB_TOKEN, GH_TOKEN, GITHUB_CODESPACE_TOKEN, askpass or git settings from
+ * the Codespace. The nonce isn't in here: it goes in on stdin, so it never appears in a process listing.
+ */
 export function scanCommand({ url, ref }) {
   const args = [
-    'env', '-u', 'GITHUB_TOKEN', '-u', 'GH_TOKEN', '-u', 'GITHUB_CODESPACE_TOKEN', '-u', 'GIT_ASKPASS', '-u', 'GIT_CONFIG_PARAMETERS',
+    'env', '-i', 'PATH="$PATH"', 'HOME="$HOME"', 'LANG=C.UTF-8',
     'node', '"$HOME/bouncer/scanner/main.js"',
     '--url', shQuote(url), '--nonce-stdin',
     ...(ref ? ['--ref', shQuote(ref)] : []),
@@ -57,20 +67,30 @@ export function scanCommand({ url, ref }) {
   return args.join(' ')
 }
 
+export const DISPLAY_NAME = 'git-bouncer sandbox'
+
 export function createArgs({ branch = 'main', machine = 'basicLinux32gb' } = {}) {
   return ['codespace', 'create', '--repo', SANDBOX_REPO, '--branch', branch, '--devcontainer-path', DEVCONTAINER,
     ...(machine ? ['--machine', machine] : []), '--idle-timeout', '10m', '--retention-period', '1h',
-    '--display-name', 'git-bouncer sandbox', '--default-permissions']
+    '--display-name', DISPLAY_NAME, '--default-permissions']
 }
 
 /**
  * @param {{exec?: typeof run, onLog?: (s: string) => void, branch?: string}} [opts]
+ *   exec: replaces running `gh` (tests); with the real one, gh is found on trusted PATH folders only
  */
 export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = process.env.BOUNCER_CODESPACE_BRANCH || 'main' } = {}) {
   // BOUNCER_CODESPACE_BRANCH lets maintainers test a PR's sandbox config; it can only pick a branch of
   // git-bouncer's own repo, never a different repo.
   if (!/^[A-Za-z0-9._/-]{1,100}$/.test(branch) || branch.startsWith('-')) throw new Error('invalid BOUNCER_CODESPACE_BRANCH')
-  const gh = (args, o = {}) => exec('gh', args, { timeoutMs: 10 * 60_000, ...o })
+  // The real gh is looked up the way git and npm are (never from the current folder, which may be the
+  // repo being checked: on Windows that folder is searched before PATH).
+  let ghBin = exec === run ? undefined : 'gh'
+  const gh = async (args, o = {}) => {
+    ghBin ??= (await which('gh')) ?? null
+    if (!ghBin) return { code: -1, stdout: '', stderr: 'gh not found', error: Object.assign(new Error('gh not found'), { code: 'ENOENT' }) }
+    return exec(ghBin, args, { timeoutMs: 10 * 60_000, ...o })
+  }
   const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', command], o)
 
   return {
@@ -89,6 +109,26 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     },
 
     async ensureImage() { return null },
+
+    /**
+     * Delete git-bouncer sandbox Codespaces a crashed or interrupted run left behind: ours only (created
+     * from ylove/git-bouncer with our display name) and older than two hours, so a scan running in another
+     * terminal is never touched. (Each also has a one-hour retention period and a ten-minute idle timeout.)
+     */
+    async sweepStale(now = Date.now()) {
+      const ls = await gh(['codespace', 'list', '--json', 'name,displayName,repository,createdAt', '--limit', '100'], { timeoutMs: 60_000 })
+      if (ls.code !== 0) return 0
+      let list
+      try { list = JSON.parse(ls.stdout) } catch { return 0 }
+      let n = 0
+      for (const c of Array.isArray(list) ? list : []) {
+        const t = Date.parse(c?.createdAt)
+        if (c?.displayName === DISPLAY_NAME && c?.repository === SANDBOX_REPO && /^[A-Za-z0-9-]{1,90}$/.test(c?.name || '') && Number.isFinite(t) && now - t > 2 * 3600_000) {
+          await gh(['codespace', 'delete', '--codespace', c.name, '--force'], { timeoutMs: 2 * 60_000 }); n++
+        }
+      }
+      return n
+    },
 
     async scan({ url, ref, nonce, onSession = () => {} }) {
       onLog('Creating a throwaway Codespace from git-bouncer\'s own sandbox config (about a minute)...')
@@ -121,7 +161,12 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
 
     async destroy(session) {
       if (!session) return
-      await gh(['codespace', 'delete', '--codespace', session.name, '--force'], { timeoutMs: 2 * 60_000 })
+      const r = await gh(['codespace', 'delete', '--codespace', session.name, '--force'], { timeoutMs: 2 * 60_000 })
+      if (r.code !== 0) {
+        // A Codespace left running uses the account's allowance: say so, with the command to remove it.
+        onLog(`Could not delete the Codespace ${session.name}. Delete it yourself with: gh codespace delete --codespace ${session.name}`)
+        throw new Error(`could not delete the Codespace ${session.name}`)
+      }
     },
 
     describe() { return 'a throwaway GitHub Codespace (uses your Codespaces allowance)' },

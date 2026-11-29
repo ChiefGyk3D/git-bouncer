@@ -228,8 +228,9 @@ export async function check(cmd, deps) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
     if (v.verdict === 'fail' || (v.verdict === 'incomplete' && !(report && report.status === 'ok'))) {
-      // A cloud build is already gone when it finishes; only a local sandbox can be kept to look around.
-      const del = CLOUD[runtime.name] ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
+      // A cloud build is already gone when it finishes, and a Codespace left running uses the account's
+      // allowance; only a local sandbox is offered to be kept for looking around (--keep still keeps any).
+      const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
         out.note(`Kept. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
@@ -254,6 +255,10 @@ export async function check(cmd, deps) {
   } finally {
     for (const s of signals) process.removeListener(s, onSignal)
     await cleanup()
-    if (session && keep && runtime && !json) out.note(`Sandbox kept: ${session.name}`)
+    if (session && keep && runtime && !json) {
+      out.note(runtime.name === 'codespace'
+        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name})`
+        : `Sandbox kept: ${session.name}`)
+    }
   }
 }

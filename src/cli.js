@@ -25,7 +25,7 @@ Options:
   --ref <branch|tag|sha>        check this ref instead of the default branch
   --allow-host <host>           also accept this git host (github.com, gitlab.com, bitbucket.org
                                 and codeberg.org are always accepted)
-  --runtime <name>              docker | podman | gcp | aws (default: Docker or Podman, whichever works)
+  --runtime <name>              docker | podman | codespace | gcp | aws (default: Docker or Podman, whichever works)
   --json                        machine-readable report on stdout (never installs anything)
   --keep                        keep the sandbox afterwards so you can inspect it
   --no-install                  clone to your machine but don't install dependencies
@@ -56,7 +56,7 @@ const OPTIONS = {
   help: { type: 'boolean', short: 'h', default: false },
   version: { type: 'boolean', short: 'v', default: false },
 }
-const RUNTIMES = ['docker', 'podman', 'gcp', 'aws']
+const RUNTIMES = ['docker', 'podman', 'codespace', 'gcp', 'aws']
 const COMMANDS = ['clone', 'scan', 'doctor', 'shell-init', 'help', 'version']
 
 /**
