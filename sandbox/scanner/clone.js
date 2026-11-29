@@ -196,7 +196,7 @@ export function linkResolver(entries, links) {
    */
   const physical = (start, backslash = false) => {
     const stack = []
-    const pending = split(start, false)
+    let pending = split(start, false)
     let hops = 0
     while (pending.length) {
       const c = pending.shift()
@@ -209,13 +209,16 @@ export function linkResolver(entries, links) {
       if (t === undefined) {
         if (!exact.has(cand)) return { missing: true }
         if (!folders.has(cand) && pending.some(x => x !== '' && x !== '.')) return { missing: true } // ENOTDIR
-        stack.splice(0, stack.length, ...cand.split('/'))
+        stack.length = 0
+        for (const part of cand.split('/')) stack.push(part)
         continue
       }
-      if (t === null) return { unreadable: true }
+      // No OS follows a link target longer than its path limit (4095 bytes on Linux, 1023 on macOS), and
+      // splitting a huge one into arguments would overflow the call stack: treat it as unresolvable.
+      if (t === null || t.length > 4096) return { unreadable: true }
       if (++hops > MAX_LINK_HOPS) return { loop: true }
       if (isAbsoluteTarget(t)) return { escape: true }
-      pending.unshift(...split(t, backslash)) // relative to the folder the link is in, which is `stack`
+      pending = split(t, backslash).concat(pending) // relative to the folder the link is in, which is `stack`
     }
     return { path: stack.join('/') }
   }
@@ -235,9 +238,9 @@ export function linkResolver(entries, links) {
         const prefix = parts.slice(0, i).join('/')
         const t = targetOf(prefix)
         if (t === undefined) continue
-        if (t === null) return { unreadable: true }
+        if (t === null || t.length > 4096) return { unreadable: true } // see physical()
         if (isAbsoluteTarget(t)) return { escape: true }
-        cur = path.posix.normalize(path.posix.join(path.posix.dirname(spell(prefix)), ...split(t, backslash), ...parts.slice(i)))
+        cur = path.posix.normalize([path.posix.dirname(spell(prefix)), split(t, backslash).join('/'), ...parts.slice(i)].join('/'))
         changed = true
         break
       }

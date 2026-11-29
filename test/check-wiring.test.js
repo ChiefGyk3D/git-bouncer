@@ -43,9 +43,21 @@ test('a clean ID check and a clean pat-down let the repo in', async () => {
   assert.equal(r.code, EXIT.PASS)
 })
 
-function frame(nonce) {
+// GHSA-mqx2-c936-684c: a scanner that couldn't look everywhere must never produce a pass.
+for (const id of ['AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE']) {
+  test(`a pat-down that reports ${id} is incomplete, not a pass`, async () => {
+    const idCheck = async () => ({ findings: [], facts: {}, complete: true })
+    const gap = { id, severity: 'medium', title: 'some files were not checked' }
+    const runtime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce, [gap]), session: { name: 'x' } }) }
+    const r = await run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck, runtime })
+    assert.equal(JSON.parse(r.out.trim()).verdict, 'incomplete')
+    assert.equal(r.code, EXIT.ERROR)
+  })
+}
+
+function frame(nonce, findings = []) {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
-    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings: [] }
+    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings }
   return `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify(report)}\n-----END BOUNCER REPORT ${nonce}-----\n`
 }
 
@@ -68,4 +80,35 @@ test('`bouncer shell-init bash` prints a snippet that never calls git for --boun
   const r = await run(['shell-init', 'bash'], {})
   assert.equal(r.code, EXIT.PASS)
   assert.match(r.out, /git-bouncer clone/)
+})
+
+// ---- GHSA-mvgm-mpx9-xcpm: a Snyk test you asked for never disappears silently ---------------------------
+
+const cleanRuntime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce), session: { name: 'x' } }) }
+const cleanId = async () => ({ findings: [], facts: {}, complete: true })
+const fakeSnyk = ({ installed = true, ready = true, test } = {}) => ({
+  installed: async () => installed, ready: async () => ready,
+  test: test ?? (async () => { throw new Error('this test must not run Snyk') }),
+})
+
+test('[GHSA-mvgm] --snyk without the Snyk CLI makes the result incomplete instead of passing', async () => {
+  for (const snyk of [fakeSnyk({ installed: false }), fakeSnyk({ ready: false })]) {
+    const r = await run(['scan', 'owner/repo', '--snyk', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk })
+    const out = JSON.parse(r.out.trim())
+    assert.equal(out.verdict, 'incomplete')
+    assert.ok(out.findings.some(f => f.id === 'SNYK-UNAVAILABLE' && f.severity === 'medium'), JSON.stringify(out.findings))
+    assert.equal(r.code, EXIT.ERROR)
+  }
+})
+
+test('[GHSA-mvgm] a Snyk run that could not finish makes the result incomplete', async () => {
+  const { snykUnavailable } = await import('../src/snyk.js')
+  const snyk = fakeSnyk({ test: async () => ({ ran: false, findings: [snykUnavailable('snyk test timed out')] }) })
+  const r = await run(['scan', 'owner/repo', '--snyk', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'incomplete')
+})
+
+test('[GHSA-mvgm] without --snyk, a missing Snyk CLI changes nothing (it is optional)', async () => {
+  const r = await run(['scan', 'owner/repo', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk: fakeSnyk({ installed: false }) })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'pass')
 })

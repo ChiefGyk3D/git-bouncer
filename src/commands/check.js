@@ -10,14 +10,13 @@ import { extractReport } from '../report.js'
 import { computeVerdict, EXIT } from '../verdict.js'
 import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
-import { snykReady, snykTest } from '../snyk.js'
+import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
+import { COVERAGE_GAPS } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
-// Findings that mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
-const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL', 'DEP-INSTALL-FAILED',
-  'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE', 'ID-IOC-UNAVAILABLE',
-  'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT'])
+// COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
+// mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
 
 /** The ID check (src/idcheck): look-alikes, known-bad repos and reputation, before anything downloads. */
 async function runIdCheck(target, deps) {
@@ -80,7 +79,9 @@ async function printPlan(runtime, target, options, stdout) {
 
 /**
  * @param {{command: 'scan'|'clone', target: object, dir: string|null, options: object}} cmd
- * @param {{out: object, prompter: object, stdout: object, version: string, idCheck?: Function, runtime?: object}} deps
+ * @param {{out: object, prompter: object, stdout: object, version: string, idCheck?: Function, runtime?: object,
+ *          snyk?: {installed: () => Promise<boolean>, ready: () => Promise<boolean>, test: Function}}} deps
+ *   snyk: replaces the Snyk CLI (tests use this so they never spend real Snyk tests)
  */
 export async function check(cmd, deps) {
   const { out, prompter, stdout, version } = deps
@@ -173,14 +174,24 @@ export async function check(cmd, deps) {
       out.note(`The sandbox could not check this repo: ${clean(report.error)}${report.errorDetail ? ` (${clean(report.errorDetail, { max: 200 })})` : ''}`)
     }
 
-    // 3. Optional Snyk, on copies of the manifests only (the token never enters the sandbox).
-    if (report && report.status === 'ok' && options.snyk !== false && await has('snyk') && await snykReady()) {
-      const wanted = options.snyk === true || await prompter.confirm('Snyk is set up here. Also run `snyk test` on the dependency manifests? (It counts toward your Snyk plan\'s monthly test limit.)', { defaultYes: false })
-      if (wanted) {
-        out.step('Snyk: testing copies of the manifest and lockfile (your token stays on this machine)')
-        const s = await snykTest({ runtime, session, packageManager: report.packageManager })
-        all.push(...s.findings)
-        if (s.note) out.note(s.note)
+    // 3. Optional Snyk, on copies of the manifests only (the token never enters the sandbox). Asked for
+    //    with --snyk (or a yes below) and unable to finish is a coverage gap, never a silent skip.
+    const snyk = deps.snyk ?? { installed: () => has('snyk'), ready: snykReady, test: snykTest }
+    if (report && report.status === 'ok' && options.snyk !== false) {
+      const installed = await snyk.installed()
+      const ready = installed && await snyk.ready()
+      if (!ready && options.snyk === true) {
+        const why = installed ? 'the snyk CLI is not signed in (run: snyk auth)' : 'the snyk CLI is not installed'
+        out.note(`You asked for Snyk, but ${why}. The result is incomplete without it.`)
+        all.push(snykUnavailable(why))
+      } else if (ready) {
+        const wanted = options.snyk === true || await prompter.confirm('Snyk is set up here. Also run `snyk test` on the dependency manifests? (It counts toward your Snyk plan\'s monthly test limit.)', { defaultYes: false })
+        if (wanted) {
+          out.step('Snyk: testing copies of the manifest and lockfile (your token stays on this machine)')
+          const s = await snyk.test({ runtime, session, packageManager: report.packageManager })
+          all.push(...s.findings)
+          if (s.note) out.note(s.note)
+        }
       }
     }
 
@@ -201,7 +212,7 @@ export async function check(cmd, deps) {
     // 4. Clone: ask before anything touches this machine.
     out.line()
     if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
-      out.note(`Some checks couldn't finish (${gaps.map(g => g.id).join(', ') || 'see above'}). Nothing bad was found, but this is not a clean result.`)
+      out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
     if (v.verdict === 'fail' || (v.verdict === 'incomplete' && !(report && report.status === 'ok'))) {
       // A cloud build is already gone when it finishes; only a local sandbox can be kept to look around.
