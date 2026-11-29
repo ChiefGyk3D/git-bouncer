@@ -16,7 +16,7 @@ A Codespace uses your account's [Codespaces allowance](https://docs.github.com/e
 
 ## What happens
 
-1. A Codespace is created from **git-bouncer's own repository**, `ylove/git-bouncer`, with its pinned `.devcontainer/sandbox/devcontainer.json`: a digest-pinned image with no features, mounts or lifecycle commands. It is never created from the repo being checked, whose own `devcontainer.json` could run commands at creation.
+1. A Codespace is created from **git-bouncer's own repository**, `ylove/git-bouncer`, with its pinned `.devcontainer/sandbox/devcontainer.json`: a digest-pinned image (Node 24, git, curl) with one digest-pinned feature, the SSH server `gh codespace ssh` needs, and no other features, mounts or lifecycle commands. It is never created from the repo being checked, whose own `devcontainer.json` could run commands at creation.
 2. osv-scanner is downloaded inside the Codespace and checked against the same SHA-256 the sandbox image pins.
 3. The scanner (from your installed git-bouncer, not from GitHub) is copied in with `gh codespace cp`.
 4. The scan runs with `gh codespace ssh`, started with an empty environment (`env -i`: PATH, HOME and a locale), and the nonce that frames its report goes in on stdin.

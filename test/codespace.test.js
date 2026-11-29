@@ -33,7 +33,9 @@ test('the sandbox devcontainer has a pinned image and no lifecycle commands', as
   const text = await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url), 'utf8')
   const conf = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ''))
   assert.match(conf.image, /@sha256:[0-9a-f]{64}$/)
-  for (const k of ['initializeCommand', 'onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand', 'features', 'mounts', 'runArgs']) {
+  // One feature only: the devcontainers SSH server (gh codespace ssh needs it), pinned by digest.
+  assert.deepEqual(Object.keys(conf.features ?? {}).map(k => k.replace(/@sha256:[0-9a-f]{64}$/, '@sha256')), ['ghcr.io/devcontainers/features/sshd@sha256'])
+  for (const k of ['initializeCommand', 'onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand', 'mounts', 'runArgs']) {
     assert.equal(conf[k], undefined, k)
   }
 })
