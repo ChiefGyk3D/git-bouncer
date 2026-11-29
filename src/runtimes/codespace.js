@@ -15,6 +15,8 @@
 //
 // Cost: it uses your account's Codespaces allowance (personal accounts get a free monthly quota).
 
+import { readdir, readFile } from 'node:fs/promises'
+import path from 'node:path'
 import { run, which } from '../proc.js'
 import { SANDBOX_DIR } from './container.js'
 
@@ -30,6 +32,26 @@ export const DEVCONTAINER = '.devcontainer/sandbox/devcontainer.json'
 /** Quote one argument for a POSIX shell. Every value passed over ssh goes through this. */
 export function shQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`
+}
+
+/**
+ * A shell script that writes the scanner's files into $HOME/bouncer/scanner, each as base64, to be fed to
+ * `sh -s` over ssh. (`gh codespace cp` needs scp in the Codespace, which a small image doesn't have.) The
+ * files are git-bouncer's own, from the installed package; names are quoted, contents are base64 only.
+ */
+export async function scannerCopyScript(scannerDir) {
+  const lines = ['set -eu', 'rm -rf "$HOME/bouncer/scanner"', 'mkdir -p "$HOME/bouncer/scanner"']
+  const entries = await readdir(scannerDir, { recursive: true, withFileTypes: true })
+  const files = entries.filter(e => e.isFile()).map(e => path.relative(scannerDir, path.join(e.parentPath ?? e.path, e.name)).split(path.sep).join('/')).sort()
+  for (const rel of files) {
+    if (!/^[A-Za-z0-9._/-]+$/.test(rel) || rel.split('/').includes('..')) throw new Error(`unexpected scanner file name: ${rel}`)
+    const data = (await readFile(path.join(scannerDir, rel))).toString('base64')
+    lines.push(`mkdir -p "$HOME/bouncer/scanner/"${shQuote(path.posix.dirname(rel))}`)
+    lines.push(`base64 -d > "$HOME/bouncer/scanner/"${shQuote(rel)} <<'BOUNCER_EOF'`)
+    for (let i = 0; i < data.length; i += 76) lines.push(data.slice(i, i + 76))
+    lines.push('BOUNCER_EOF')
+  }
+  return `${lines.join('\n')}\n`
 }
 
 /** Commands run inside the Codespace. All constants, except the quoted, already-validated scan inputs. */
@@ -160,7 +182,7 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
         await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })
         if (setup.code !== 0) throw new Error(`could not prepare the Codespace: ${setup.stderr.trim().split('\n').pop()}`)
-        const cp = await gh(['codespace', 'cp', '--codespace', name, '--recursive', `${SANDBOX_DIR}scanner`, 'remote:bouncer/scanner'])
+        const cp = await ssh(name, 'sh -s', { timeoutMs: 5 * 60_000, input: await scannerCopyScript(path.join(SANDBOX_DIR, 'scanner')) })
         if (cp.code !== 0) throw new Error(`could not copy the scanner into the Codespace: ${cp.stderr.trim().split('\n').pop()}`)
         const r = await ssh(name, scanCommand({ url, ref }), { timeoutMs: 30 * 60_000, input: `${nonce}\n`, onStderr: s => onLog(s.trimEnd()) })
         return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, session }

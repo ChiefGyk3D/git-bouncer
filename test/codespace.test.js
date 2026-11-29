@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
-import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER } from '../src/runtimes/codespace.js'
+import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, scannerCopyScript } from '../src/runtimes/codespace.js'
 
 test('shQuote makes any value a single inert shell word', () => {
   assert.equal(shQuote("it's"), "'it'\\''s'")
@@ -126,4 +126,25 @@ test('the scan waits until the Codespace is Available, and gives up clearly if i
   const stuck = createCodespaceRuntime({ exec: async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'stuck\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Provisioning\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }),
     startTimeoutMs: 50, pollMs: 10, now: () => clock, sleep: async ms => { clock += ms; if (clock > 1000) throw new Error('never gave up') } })
   await assert.rejects(stuck.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /did not start within/)
+})
+
+test('the scanner is copied in over ssh as base64, not with scp (small images have none)', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const p = (await import('node:path')).default
+  const dir = await mkdtemp(p.join(tmpdir(), 'bouncer-scanner-'))
+  const home = await mkdtemp(p.join(tmpdir(), 'bouncer-copy-'))
+  const text = "console.log('a $HOME `x` \\'q\\' BOUNCER_EOF')\n"
+  try {
+    await mkdir(p.join(dir, 'checks'), { recursive: true })
+    await writeFile(p.join(dir, 'main.js'), text)
+    await writeFile(p.join(dir, 'checks', 'x.js'), Buffer.from([0, 1, 2, 255]))
+    const script = await scannerCopyScript(dir)
+    assert.doesNotMatch(script, /console\.log/, 'file contents only ever travel as base64')
+    if (process.platform !== 'win32') {
+      execFileSync('sh', ['-s'], { input: script, env: { ...process.env, HOME: home } })
+      assert.equal(await readFile(p.join(home, 'bouncer', 'scanner', 'main.js'), 'utf8'), text)
+      assert.deepEqual([...await readFile(p.join(home, 'bouncer', 'scanner', 'checks', 'x.js'))], [0, 1, 2, 255])
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); await rm(home, { recursive: true, force: true }) }
 })
