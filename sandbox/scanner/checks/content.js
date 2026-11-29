@@ -634,7 +634,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
   // depend on dotnet.js at all.
   addDotnetFloor(findings, files, { root })
   // A Cargo build script or proc-macro crate: never PASS either (cargo-floor.js).
-  addCargoFloor(findings, files, { root })
+  addCargoFloor(findings, files)
   // Committed files, by folded path: is the program an MSBuild <Exec> runs one the repo ships?
   const folded = new Set(files.map(f => foldPath(f)))
   const committed = p => folded.has(foldPath(p))

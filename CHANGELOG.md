@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A Cargo build that runs repo code is never called safe** (first step of #36; other build systems stay open). A repo with a `build.rs`, a `build =` key under `[package]` or a `proc-macro = true` crate gets `CARGO-BUILD-UNVERIFIED`: at best `? BUILD IT IN A SANDBOX`, exit code 2. The clean-result message says not to open the folder in an IDE on this machine (rust-analyzer runs build scripts and proc macros). Dependencies' build scripts are not analysed.
+- **A Rust repo is never called safe** (first step of #36; other build systems stay open). Deliberately blunt: any repo with a `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain(.toml)` or `.cargo/config(.toml)` gets `CARGO-BUILD-UNVERIFIED`, by file name only: at best `? BUILD IT IN A SANDBOX`, exit code 2. The messages say not to open the folder in an IDE on this machine (rust-analyzer runs build scripts and proc macros). Dependencies' build scripts are not analysed.
 
 ## 1.1.0
 
