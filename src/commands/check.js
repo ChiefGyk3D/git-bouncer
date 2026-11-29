@@ -186,6 +186,11 @@ export async function check(cmd, deps) {
     }
     session = result.session
     const { report, complete, problems } = extractReport(result.reportText, nonce)
+    // A report can be recovered from a sandbox that timed out or exited nonzero, so a run that did not end
+    // cleanly is never a clean verdict. Cloud runtimes return neither field (they track report completeness
+    // themselves), so only a reported timeout or a numeric nonzero exit code counts here.
+    if (result.timedOut === true) problems.push('the sandbox timed out before it finished')
+    else if (typeof result.exitCode === 'number' && result.exitCode !== 0) problems.push(`the sandbox exited with code ${result.exitCode}`)
     if (report) all.push(...report.findings)
     for (const p of problems) {
       all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: p })
