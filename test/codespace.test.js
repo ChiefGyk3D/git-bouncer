@@ -60,6 +60,7 @@ test('a failed setup still reports the Codespace so it gets deleted', async () =
   const exec = async (cmd, args) => {
     calls.push(args.slice(0, 2).join(' '))
     if (args[1] === 'create') return { code: 0, stdout: 'crispy-space-xyz\n', stderr: '' }
+    if (args[0] === 'api' && args[1] === 'user/codespaces/crispy-space-xyz') return { code: 0, stdout: 'Available\n', stderr: '' }
     if (args[1] === 'ssh') return { code: 1, stdout: '', stderr: 'boom' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -98,4 +99,29 @@ test('a Codespace that fails to delete is reported, with the command to delete i
   const rt = createCodespaceRuntime({ exec: async () => ({ code: 1, stdout: '', stderr: 'nope' }), onLog: s => logs.push(s) })
   await assert.rejects(rt.destroy({ name: 'crispy-space-xyz' }))
   assert.match(logs.join('\n'), /gh codespace delete --codespace crispy-space-xyz/)
+})
+
+test('the scan waits until the Codespace is Available, and gives up clearly if it never starts', async () => {
+  const states = ['Provisioning', 'Starting', 'Available']
+  const seen = []
+  const exec = async (cmd, args) => {
+    seen.push(args.slice(0, 2).join(' '))
+    if (args[1] === 'create') return { code: 0, stdout: 'slow-start\n', stderr: '' }
+    if (args[0] === 'api' && args[1] === 'user/codespaces/slow-start') return { code: 0, stdout: `${states.shift() ?? 'Available'}\n`, stderr: '' }
+    if (args[1] === 'ssh') return { code: 1, stdout: '', stderr: 'stop here' }
+    return { code: 0, stdout: '', stderr: '' }
+  }
+  const slept = []
+  const rt = createCodespaceRuntime({ exec, pollMs: 5, sleep: async ms => { slept.push(ms) } })
+  await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /could not prepare/)
+  assert.equal(slept.length, 2, 'polled until Available, then went on to set up')
+  assert.ok(seen.indexOf('codespace ssh') > seen.lastIndexOf('api user/codespaces/slow-start'))
+
+  const failed = createCodespaceRuntime({ exec: async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'bad\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Failed\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }), sleep: async () => {} })
+  await assert.rejects(failed.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /did not start \(state: Failed\)/)
+
+  let clock = 0
+  const stuck = createCodespaceRuntime({ exec: async (cmd, args) => (args[1] === 'create' ? { code: 0, stdout: 'stuck\n', stderr: '' } : args[0] === 'api' ? { code: 0, stdout: 'Provisioning\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }),
+    startTimeoutMs: 50, pollMs: 10, now: () => clock, sleep: async ms => { clock += ms; if (clock > 1000) throw new Error('never gave up') } })
+  await assert.rejects(stuck.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /did not start within/)
 })

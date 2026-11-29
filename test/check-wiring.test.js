@@ -112,3 +112,13 @@ test('[GHSA-mvgm] without --snyk, a missing Snyk CLI changes nothing (it is opti
   const r = await run(['scan', 'owner/repo', '--json'], { idCheck: cleanId, runtime: cleanRuntime, snyk: fakeSnyk({ installed: false }) })
   assert.equal(JSON.parse(r.out.trim()).verdict, 'pass')
 })
+
+test('a sandbox that cannot start is a clear error (exit 2), not an internal crash', async () => {
+  const idCheck = async () => ({ findings: [], facts: {}, complete: true })
+  const runtime = { ...neverUsedRuntime, scan: async () => { throw new Error('the Codespace did not start (state: Failed)') } }
+  const r = await run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck, runtime })
+  assert.equal(r.code, EXIT.ERROR)
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'incomplete')
+  assert.match(r.err, /The sandbox could not run: the Codespace did not start/)
+  assert.doesNotMatch(r.err, /internal error/)
+})

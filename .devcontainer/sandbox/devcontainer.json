@@ -3,9 +3,10 @@
 // the repo being checked: a suspect repo's own devcontainer.json could run commands at creation time,
 // with a GitHub token present.
 //
-// Deliberately boring: the standard Codespaces image pinned by digest, and no features, lifecycle
-// commands (postCreateCommand etc.), mounts, secrets, ports or extensions.
+// Deliberately boring: a small dev container image with Node 24, git and curl (all the scanner needs),
+// pinned by digest, and no features, lifecycle commands (postCreateCommand etc.), mounts, secrets, ports
+// or extensions. (The much larger universal image took over five minutes to start.)
 {
   "name": "git-bouncer sandbox",
-  "image": "mcr.microsoft.com/devcontainers/universal:2@sha256:dca6a985ffbbc74007a13b6f56ac0fbbc5febae081350b66e865a5549338134b"
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm@sha256:3c8ce4987c62687416c86d803e2bef2a193ed25b370ed4378992c3b154dd65d5"
 }

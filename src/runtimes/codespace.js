@@ -79,7 +79,7 @@ export function createArgs({ branch = 'main', machine = 'basicLinux32gb' } = {})
  * @param {{exec?: typeof run, onLog?: (s: string) => void, branch?: string}} [opts]
  *   exec: replaces running `gh` (tests); with the real one, gh is found on trusted PATH folders only
  */
-export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = process.env.BOUNCER_CODESPACE_BRANCH || 'main' } = {}) {
+export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = process.env.BOUNCER_CODESPACE_BRANCH || 'main', startTimeoutMs = 10 * 60_000, pollMs = 10_000, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now } = {}) {
   // BOUNCER_CODESPACE_BRANCH lets maintainers test a PR's sandbox config; it can only pick a branch of
   // git-bouncer's own repo, never a different repo.
   if (!/^[A-Za-z0-9._/-]{1,100}$/.test(branch) || branch.startsWith('-')) throw new Error('invalid BOUNCER_CODESPACE_BRANCH')
@@ -92,6 +92,22 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     return exec(ghBin, args, { timeoutMs: 10 * 60_000, ...o })
   }
   const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', command], o)
+  /**
+   * `gh codespace create` can return while the Codespace is still being provisioned, and ssh gives up
+   * waiting long before a large image is ready. Poll its state (GitHub's API) until it is Available.
+   */
+  const waitUntilAvailable = async name => {
+    const deadline = now() + startTimeoutMs
+    for (let tries = 0; ; tries++) {
+      const r = await gh(['api', `user/codespaces/${name}`, '--jq', '.state'], { timeoutMs: 30_000 })
+      const state = r.code === 0 ? r.stdout.trim() : ''
+      if (state === 'Available') return
+      if (/^(Failed|Shutdown|ShuttingDown|Deleted|Unavailable)$/.test(state)) throw new Error(`the Codespace did not start (state: ${state})`)
+      if (now() >= deadline) throw new Error(`the Codespace did not start within ${Math.round(startTimeoutMs / 60_000)} minutes (last state: ${state || 'unknown'})`)
+      if (tries % 3 === 0) onLog(`Waiting for the Codespace to start (${state || 'checking'})...`)
+      await sleep(pollMs)
+    }
+  }
 
   return {
     name: 'codespace',
@@ -141,6 +157,7 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
       const session = { engine: 'codespace', name }
       onSession(session) // registered at once, so an interrupt deletes the Codespace
       try {
+        await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })
         if (setup.code !== 0) throw new Error(`could not prepare the Codespace: ${setup.stderr.trim().split('\n').pop()}`)
         const cp = await gh(['codespace', 'cp', '--codespace', name, '--recursive', `${SANDBOX_DIR}scanner`, 'remote:bouncer/scanner'])

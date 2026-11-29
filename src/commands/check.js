@@ -171,11 +171,16 @@ export async function check(cmd, deps) {
     const nonce = randomBytes(16).toString('hex')
     let result
     try {
-      // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it.
+      // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it, and
+      // the cleanup below never depends on the error object.
       result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, sandboxDir: SANDBOX_DIR, onSession: s => { session = s } })
-    } finally {
-      // onSession already registered the sandbox before it started, so cleanup never depends on the
-      // error object. (Reading the session from a caught exception was redundant; Snyk Code flagged it.)
+    } catch (e) {
+      // The sandbox couldn't start or run (a Codespace that never came up, a cloud build that failed to
+      // queue): nothing was checked, so this is an error, said plainly, never an internal crash.
+      const why = clean(String(e?.message ?? e), { max: 300 })
+      out.note(`The sandbox could not run: ${why}`)
+      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why })}\n`)
+      return EXIT.ERROR
     }
     session = result.session
     const { report, complete, problems } = extractReport(result.reportText, nonce)
