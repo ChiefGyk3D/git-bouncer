@@ -367,7 +367,7 @@ test('a package the sandbox did not install (another OS) is asked of the registr
   const says = flag => async url => { asked.push(url); return { ok: true, json: async () => ({ versions: { '1.0.0': flag ? { hasInstallScript: true } : {} } }) } }
   const scripted = await withFakeNpm(files, npm, { registry: says(true) })
   assert.ok(scripted.r.some(f => f.id === 'DEP-INSTALL-SCRIPT' && /@acme\/mac-only/.test(f.evidence) && /registry says/.test(f.evidence)), ids(scripted.r))
-  assert.equal(asked[0], 'https://registry.npmjs.org/@acme%2fmac-only')
+  assert.equal(asked[0], 'https://registry.npmjs.org/@acme%2Fmac-only')
   const quiet = await withFakeNpm(files, npm, { registry: says(false) })
   assert.ok(!quiet.r.some(f => /^DEP-INSTALL-SCRIPT|DEP-SCRIPTS-UNCHECKED/.test(f.id)), ids(quiet.r))
   const down = await withFakeNpm(files, npm, { registry: async () => { throw new Error('offline') } })
@@ -544,7 +544,7 @@ test('a registry URL that URL parsing would rewrite (dot segments, %2e) is never
 })
 
 test('URL specs are recognized however their scheme is written, and every hosted-git shortcut counts', async () => {
-  for (const [spec, sev] of [['HTTPS://x.invalid/a.tgz', 'low'], ['Http://x.invalid/a.tgz', 'high'], ['GIT+SSH://git@x.invalid/a.git', 'low'], ['GITLAB:u/r', 'low'], ['sourcehut:~u/r', 'low'], ['gist:abc123', 'low']]) {
+  for (const [spec, sev] of [['HTTPS://x.invalid/a.tgz', 'low'], ['Http://x.invalid/a.tgz', 'high'], ['GIT+SSH://git@github.com/o/r.git', 'low'], ['GITLAB:u/r', 'low'], ['sourcehut:~u/r', 'low'], ['gist:abc123', 'low']]) {
     const r = await deps({ 'package.json': JSON.stringify({ dependencies: { x: spec } }) })
     assert.ok(r.some(f => f.id === 'DEP-SPEC-URL' && f.severity === sev), `${spec} ${ids(r)}`)
   }

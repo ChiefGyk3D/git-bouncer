@@ -142,7 +142,9 @@ export async function registryInstallScripts(pkgs, fetchImpl = globalThis.fetch)
     if (++asked > MAX_REGISTRY_LOOKUPS || typeof fetchImpl !== 'function') { for (const p of list) unchecked.push(`${name}@${p.version}`); continue }
     let versions = null
     try {
-      const res = await fetchImpl(`${REGISTRY}${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, redirect: 'error', signal: AbortSignal.timeout(30_000) })
+      // The registry's URL form of a name: @scope%2Fname, everything else percent-encoded.
+      const urlName = name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name)
+      const res = await fetchImpl(`${REGISTRY}${urlName}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, redirect: 'error', signal: AbortSignal.timeout(30_000) })
       if (res.ok) versions = (await res.json())?.versions ?? null
     } catch { versions = null }
     for (const p of list) {

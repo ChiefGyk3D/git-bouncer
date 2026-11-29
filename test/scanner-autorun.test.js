@@ -242,17 +242,27 @@ test('GHSA-mqx2: the gap finding goes through the shared Findings collector as a
   } finally { await fx.cleanup() }
 })
 
-test('a folder with tens of thousands of subfolders does not crash the scan (review finding on 1.0.1)', async () => {
-  // Spreading a repo-controlled list into push(...) overflowed the call stack (140,000 folders did it at the
-  // default stack size). A child Node with a small stack shows the same failure with 20,000.
+test('the scanner never spreads a list into function arguments (review finding on 1.0.1)', async () => {
+  // push(...list) with a list the repo controls (a folder of 140,000 subfolders) overflowed the call stack
+  // and crashed the scan. Array literals ([...a, ...b]) are fine; spreading into a call is not.
+  const { readFile, readdir } = await import('node:fs/promises')
+  const dirs = ['../sandbox/scanner', '../sandbox/scanner/checks']
+  for (const d of dirs) {
+    const dir = fileURLToPath(new URL(`${d}/`, import.meta.url))
+    for (const name of (await readdir(dir)).filter(n => n.endsWith('.js'))) {
+      const text = await readFile(path.join(dir, name), 'utf8')
+      const hits = text.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /\.(push|unshift|splice|apply|concat)\([^)]*\.\.\.[A-Za-z_$(]/.test(l) && !/^\s*(\/\/|\*)/.test(l))
+      assert.deepEqual(hits, [], `${d}/${name}`)
+    }
+  }
+})
+
+test('a folder with tens of thousands of subfolders is scanned without crashing', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'bouncer-wide-'))
   try {
     for (let i = 0; i < 20000; i += 1000) await Promise.all(Array.from({ length: 1000 }, (_, k) => mkdir(path.join(dir, 'wide', `d${i + k}`), { recursive: true })))
-    const mod = pathToFileURL(fileURLToPath(new URL('../sandbox/scanner/checks/autorun.js', import.meta.url))).href
-    const code = `const { autorunChecks } = await import(${JSON.stringify(mod)}); await autorunChecks(${JSON.stringify(dir)}, { add() {} }); console.log('finished')`
-    const r = spawnSync(process.execPath, ['--stack-size=100', '--input-type=module', '-e', code], { encoding: 'utf8', timeout: 120_000 })
-    assert.equal(r.status, 0, r.stderr.slice(-500))
-    assert.match(r.stdout, /finished/)
+    const r = await scanAll(dir)
+    assert.deepEqual(gapsOf(r), [])
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 

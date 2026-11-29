@@ -179,15 +179,14 @@ export function lockfileNotRegistryOnly(text) {
 /** The repo's lockfile npm ci would use, read as text; undefined when it is not a plain file or too large. */
 async function readRepoLockfile(dest) {
   for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) { // npm prefers the shrinkwrap
-    // `dest` is the folder this run just created and verified; `name` is a constant. Read through one
-    // handle opened without following links (checkout writes links as plain files anyway), so the file
-    // that is checked is the file that is read.
-    const file = path.join(dest, name)
-    const st = await lstat(file).catch(() => null)
-    if (!st) continue
-    if (!st.isFile()) return undefined
+    // `dest` is the folder this run just created and verified; `name` is a constant. Opened once, without
+    // following links (checkout writes links as plain files anyway), and only the open handle is checked:
+    // no separate check of the path that the file could be swapped behind.
     let fh
-    try { fh = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)) } catch { return undefined }
+    try { fh = await open(path.join(dest, name), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)) } catch (e) {
+      if (e?.code === 'ENOENT') continue
+      return undefined // a link (ELOOP), or unreadable
+    }
     try {
       const now = await fh.stat()
       if (!now.isFile() || now.size > 64 * 1024 * 1024) return undefined
