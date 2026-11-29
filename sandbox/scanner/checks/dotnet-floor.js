@@ -14,7 +14,7 @@ import { openSync, readSync, closeSync } from 'node:fs'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { DOTNET_FLOOR_ID } from '../findings.js'
-import { isFileBasedApp, scriptUsesNuget } from './filebased.js'
+import { isFileBasedApp, scriptUsesNuget, shebangApp } from './filebased.js'
 
 export { DOTNET_FLOOR_ID }
 
@@ -60,8 +60,9 @@ export function isDotnetBuildInput(rel, abs) {
 export function isDotnetSourceInput(rel, abs) {
   const ext = path.posix.extname(foldPath(String(rel)))
   if (ext === '.cs') return isFileBasedApp(abs)
-  if (ext === '.csx' || ext === '.fsx') return scriptUsesNuget(abs)
-  return false
+  if ((ext === '.csx' || ext === '.fsx') && scriptUsesNuget(abs)) return true
+  // Any other file the SDK would run as an app: it starts with "#!" and has a #: directive (round 3).
+  return shebangApp(abs) !== null
 }
 
 /**

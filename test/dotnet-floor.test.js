@@ -152,3 +152,9 @@ test('clone: before the (default-no) prompt, the .NET note says why, and the aft
   assert.match(note, /never calls a \.NET build safe/)
   assert.match(note, /throwaway environment/)
 })
+
+test('the floor on its own (content checks only) for a file of any name starting with "#!" and carrying #: directives', async () => {
+  const body = '#!/usr/bin/env dotnet\n#:package Acme.Helpers@1.0.0\nSystem.Console.WriteLine(1);\n'
+  assert.equal((await floorOf({ tool: body }, { dotnet: false })).length, 1)
+  assert.equal((await floorOf({ 'bin/deploy': '#!/bin/sh\necho hi\n' }, { dotnet: false })).length, 0)
+})

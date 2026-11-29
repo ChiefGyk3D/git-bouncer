@@ -79,6 +79,32 @@ export function fileBasedHeader(abs) {
   return directivesOf(h.buf, { truncated: h.size > h.buf.length })
 }
 
+/**
+ * Does the file start with the two bytes "#!"? The SDK takes any such file as a file-based app's entry point,
+ * whatever its name (VirtualProjectBuilder.IsValidEntryPointPath: `dotnet run tool`; release audit round 3).
+ */
+export function startsWithShebang(abs) {
+  const h = readHead(abs, 2)
+  return h !== null && h.buf.length === 2 && h.buf[0] === 0x23 && h.buf[1] === 0x21
+}
+
+// The directives the SDK acts on (and the ones newer SDKs add). In a file that isn't .cs, a `#:` line of
+// another kind is a comment style some shell scripts use ("#: Usage: ..."), and the SDK would only stop
+// with an error on it, so it doesn't make the file an app.
+const SDK_DIRECTIVES = new Set(['package', 'sdk', 'property', 'project', 'include', 'exclude', 'ref', 'reference', 'file'])
+
+/**
+ * A file of any name that starts with "#!" and has a `#:` directive the SDK acts on: a file-based app it
+ * would build (`#!/usr/bin/env dotnet` + `#:package ...` in a file called `tool`). An ordinary shell or
+ * Python script starting with "#!" has none, and isn't one.
+ * @returns {{directives: object[], capped: boolean}|null}  the directives, or null when it isn't one
+ */
+export function shebangApp(abs) {
+  if (!startsWithShebang(abs)) return null
+  const h = fileBasedHeader(abs)
+  return h && h.directives.some(d => SDK_DIRECTIVES.has(d.kind)) ? h : null
+}
+
 /** Is this C# file a file-based app (any `#:` or `#!` line, or too large to read)? */
 export function isFileBasedApp(abs) {
   const h = fileBasedHeader(abs)

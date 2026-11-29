@@ -33,7 +33,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { addDotnetFloor, isXcodeProjectFile } from './dotnet-floor.js'
-import { fileBasedHeader, nameAndVersion, propertyOf, scriptPackages } from './filebased.js'
+import { fileBasedHeader, nameAndVersion, propertyOf, scriptPackages, shebangApp } from './filebased.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
@@ -2394,9 +2394,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   // (1.1.0 release audit). Its header is read here and turned into a virtual project below.
   const apps = []
   for (const rel of files) {
-    if (path.posix.extname(foldPath(rel)) !== '.cs') continue
-    const h = fileBasedHeader(path.join(root, rel))
-    if (h && (h.directives.length || h.capped)) apps.push({ rel, ...h })
+    if (path.posix.extname(foldPath(rel)) === '.cs') {
+      const h = fileBasedHeader(path.join(root, rel))
+      if (h && (h.directives.length || h.capped)) apps.push({ rel, ...h })
+      continue
+    }
+    // Any other file the SDK takes as an entry point: it starts with "#!", and has #: directives (`dotnet run
+    // tool` with no extension; release audit round 3).
+    const h = shebangApp(path.join(root, rel))
+    if (h) apps.push({ rel, ...h })
   }
   // C# and F# scripts that restore NuGet packages (`#r "nuget: Id, 1.0"`, `#load "nuget: ..."`).
   const scripts = []

@@ -211,6 +211,27 @@ test('round 2: NuGet references in C#/F# scripts go through the package checks, 
   assert.equal(r.verdict, 'fail', ids(r.findings))
 })
 
+test('round 3: any file starting with "#!" that has #: directives is an app, whatever its name; ordinary #! scripts are not', async () => {
+  const body = '#!/usr/bin/env dotnet\n#:package VS_Builder.MSBuildAnalyzer@1.0.0\nSystem.Console.WriteLine(1);\n'
+  for (const [label, name] of [['N1 extensionless "tool"', 'tool'], ['N2 "setup.csharp"', 'scripts/setup.csharp'], ['a .sh name', 'run.sh']]) {
+    const r = await scan({ [name]: body })
+    assert.equal(r.verdict, 'fail', `${label}: ${ids(r.findings)}`)
+    assert.ok(r.findings.some(f => f.id === 'IOC-MATCH' && f.severity === 'critical'), `${label}: ${ids(r.findings)}`)
+  }
+  for (const [name, text] of [
+    ['bin/deploy', '#!/bin/sh\nset -e\necho deploying\n'],
+    ['tools/report.py', '#!/usr/bin/env python3\nimport sys\nprint(sys.argv)\n'],
+    ['bin/usage', '#!/bin/bash\n#: Usage: usage [-h]\n#: Prints this help.\necho help\n'],
+  ]) {
+    const r = await scan({ [name]: text, 'README.md': 'x' })
+    assert.ok(!r.findings.some(f => f.id === DOTNET_FLOOR_ID), `${name}: ${ids(r.findings)}`)
+    assert.ok(!r.found, name)
+  }
+  // "#!" must be the first two bytes, as the SDK checks: a #: line in a file that doesn't start with it isn't an app.
+  const notFirst = await scan({ 'notes.txt': '\n#!/usr/bin/env dotnet\n#:package VS_Builder.MSBuildAnalyzer@1.0.0\n' })
+  assert.ok(!notFirst.findings.some(f => f.id === DOTNET_FLOOR_ID), ids(notFirst.findings))
+})
+
 // --- A free name another package sets: only in the same build (real-repo rescan: App-vNext/Polly) ------
 
 // Shouldly 4.3.0's buildTransitive/Shouldly.targets and Cake.Sdk 7.0.0's build/Cake.Sdk.props, as they are.
