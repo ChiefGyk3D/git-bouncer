@@ -58,7 +58,10 @@ test('false positives: crates with no build script and no proc macro do not trig
   for (const files of [
     { 'Cargo.toml': PKG, 'src/main.rs': MAIN },
     { 'Cargo.toml': `${PKG}\n[dependencies]\nserde = "1"\n\n[lib]\nname = "demo"\nproc-macro = false\n`, 'src/lib.rs': '\n' },
-    { 'Cargo.toml': `${PKG}build = false\n`, 'build.rs': 'fn main() {}\n', 'src/main.rs': MAIN },
+    { 'Cargo.toml': `${PKG}build = false\n`, 'src/main.rs': MAIN },
+    // Multi-line arrays and strings, lib crate types, a toolchain without a path: all readable, none run code.
+    { 'Cargo.toml': '[workspace]\nmembers = [\n  "a", # first\n  "b",\n]\nresolver = "2"\n', 'a/Cargo.toml': `${PKG}\n[lib]\ncrate-type = ["rlib", "cdylib"]\n[dependencies]\nx = { version = "1", features = ["a"] }\ndoc = """\nline\n"""\n`, 'a/src/lib.rs': '\n', 'rust-toolchain.toml': '[toolchain]\nchannel = "stable"\n' },
+    { 'rust-toolchain': 'stable\n', 'Cargo.toml': PKG, 'src/main.rs': MAIN },
     // "build" and "proc-macro" under other tables are not the package's build script or the lib's flag.
     { 'Cargo.toml': `${PKG}\n[profile.dev]\nbuild = "x"\n\n[package.metadata.docs]\nproc-macro = true\n`, 'src/main.rs': MAIN },
     { 'Cargo.toml': `${PKG}\n# build = "b.rs"\n# proc-macro = true\n`, 'src/main.rs': MAIN },
@@ -72,10 +75,42 @@ test('false positives: crates with no build script and no proc macro do not trig
   }
 })
 
+const LS = String.fromCharCode(0x2028)
+const MORE = {
+  'build = false does not cancel a build.rs': { 'Cargo.toml': `${PKG}build = false\n`, 'build.rs': 'fn main() {}\n', 'src/main.rs': MAIN },
+  'lone CR line breaks, build key on a later line': { 'Cargo.toml': '[package]\rname = "x"\rbuild = "b.rs"\r', 'src/main.rs': MAIN },
+  'crate-type string': { 'Cargo.toml': `${PKG}\n[lib]\ncrate-type = "proc-macro"\n`, 'src/lib.rs': '\n' },
+  'crate-type array, multi-line, odd case': { 'Cargo.toml': `${PKG}\n[lib]\ncrate-type = [\n  "rlib",\n  "Proc-Macro",\n]\n`, 'src/lib.rs': '\n' },
+  'crate-type in an inline lib table': { 'Cargo.toml': `lib = { crate-type = ["proc-macro"] }\n${PKG}`, 'src/lib.rs': '\n' },
+  'crate-type with an escape': { 'Cargo.toml': `${PKG}\n[lib]\ncrate-type = ["proc\\u002dmacro"]\n`, 'src/lib.rs': '\n' },
+  '.cargo/config.toml at the root': { 'Cargo.toml': PKG, '.cargo/config.toml': '[build]\nrustc-wrapper = "x"\n', 'src/main.rs': MAIN },
+  '.cargo/config (no extension) above a member': { 'Cargo.toml': '[workspace]\nmembers = ["m"]\n', '.cargo/config': '[build]\n', 'm/Cargo.toml': PKG, 'm/src/lib.rs': '\n' },
+  '.cargo/config.toml in the crate folder': { 'c/Cargo.toml': PKG, 'c/.cargo/config.toml': '[build]\n', 'c/src/lib.rs': '\n' },
+  'rust-toolchain.toml with a path key': { 'Cargo.toml': PKG, 'rust-toolchain.toml': '[toolchain]\npath = "tools/rust"\n', 'src/main.rs': MAIN },
+  'rust-toolchain with a path key, above a member': { 'rust-toolchain': 'path = "x"\n', 'a/b/Cargo.toml': PKG, 'a/b/src/lib.rs': '\n' },
+  'a manifest line that is not a key, header or comment': { 'Cargo.toml': `${PKG}this is not toml\n`, 'src/main.rs': MAIN },
+  'an unterminated multi-line value': { 'Cargo.toml': `${PKG}deps = [\n "a",\n`, 'src/main.rs': MAIN },
+  'a Unicode line separator in the manifest': { 'Cargo.toml': `${PKG}# note${LS}build = "b.rs"\n`, 'src/main.rs': MAIN },
+  'a NUL byte (UTF-16 manifest)': { 'Cargo.toml': Buffer.from(`﻿${PKG}`, 'utf16le'), 'src/main.rs': MAIN },
+  'bytes that are not UTF-8': { 'Cargo.toml': Buffer.concat([Buffer.from(PKG), Buffer.from([0xff, 0xfe, 0x80, 0x0a])]), 'src/main.rs': MAIN },
+}
+for (const [name, files] of Object.entries(MORE)) {
+  test(`CARGO-BUILD-UNVERIFIED fails closed: ${name}`, async () => {
+    const all = await scan(files)
+    assert.equal(floor(all).length, 1, name)
+    assert.notEqual(verdictOf(all), 'pass')
+  })
+}
+
+test('negative: a .cargo folder with no config file and a toolchain with no path stay clean', async () => {
+  const all = await scan({ 'Cargo.toml': PKG, '.cargo/notes.txt': 'x', 'rust-toolchain.toml': '[toolchain]\nchannel = "1.80"\n', 'src/main.rs': MAIN })
+  assert.deepEqual(floor(all), [])
+})
+
 test('readCargoToml and addCargoFloor: what is read, and added once', () => {
-  assert.deepEqual(readCargoToml(`${PKG}build = "b.rs"`), { buildScript: true, buildOff: false, procMacro: false })
-  assert.deepEqual(readCargoToml(`${PKG}build = false`), { buildScript: false, buildOff: true, procMacro: false })
-  assert.deepEqual(readCargoToml('[lib]\nproc-macro = true'), { buildScript: false, buildOff: false, procMacro: true })
+  assert.equal(readCargoToml(`${PKG}build = "b.rs"`).buildKey, true)
+  assert.equal(readCargoToml('[lib]\nproc-macro = true').procMacro, true)
+  assert.equal(readCargoToml(PKG).unreadable, false)
   const f = new Findings()
   assert.equal(addCargoFloor(f, ['README.md']), false)
   assert.equal(addCargoFloor(f, ['Cargo.toml']), true, 'a Cargo.toml that cannot be read counts (cannot tell)')
