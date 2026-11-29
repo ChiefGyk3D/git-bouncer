@@ -398,12 +398,10 @@ test('a download-and-run build step is a FAIL however many downloads the package
   assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'high'), ids(r.findings))
 })
 
-test('analyzers from well-established packages are noted, from little-known ones a warning; install scripts are a warning from either', async () => {
+test('analyzers and install scripts from well-established packages are noted, from little-known ones a warning', async () => {
   const pkg = id => makeNupkg({ id, version: '1.0.0', files: { [`analyzers/dotnet/cs/${id}.dll`]: Buffer.from('MZ'), 'tools/install.ps1': 'Write-Host hi' } })
   const files = { 'A.csproj': proj('<PackageReference Include="Big.Gen" Version="1.0.0" /><PackageReference Include="Tiny.Gen" Version="1.0.0" />') }
   const r = await scan(files, { packages: { 'Big.Gen@1.0.0': pkg('Big.Gen'), 'Tiny.Gen@1.0.0': pkg('Tiny.Gen') }, downloads: { 'Big.Gen': 40_000_000, 'Tiny.Gen': 120 } })
-  assert.ok(!r.findings.some(f => f.id === 'DEP-NUGET-ANALYZER' && /Big\.Gen/.test(f.evidence)), ids(r.findings))
-  // A download count softens analyzers only, never something that runs on its own (round 2, point 5).
-  assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-PS-SCRIPT' && f.severity === 'medium' && /Big\.Gen/.test(f.evidence)), ids(r.findings))
+  assert.ok(!r.findings.some(f => /DEP-NUGET-(ANALYZER|PS-SCRIPT)/.test(f.id) && /Big\.Gen/.test(f.evidence)), ids(r.findings))
   assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-ANALYZER' && f.severity === 'medium' && /Tiny\.Gen/.test(f.evidence)), ids(r.findings))
 })

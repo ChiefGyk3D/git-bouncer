@@ -15,7 +15,7 @@
 // Errors are ZipError. Callers report them as "could not be inspected" (a coverage gap).
 
 import { createHash } from 'node:crypto'
-import { inflateRawSync } from 'node:zlib'
+import { inflateRawSync, constants as zlibConstants } from 'node:zlib'
 
 export class ZipError extends Error {}
 
@@ -173,6 +173,21 @@ export function nugetContentHash(buf) {
 }
 
 /**
+ * The first `n` bytes of an entry, without reading the rest (an entry too large to read in full can still
+ * be told apart from an MSBuild file by how it starts). Not verified: only for deciding what to read.
+ */
+export function peekEntry(buf, e, n = 4096) {
+  const data = buf.subarray(e.dataStart, e.dataStart + e.csize)
+  if (e.method === 0) return Buffer.from(data.subarray(0, n))
+  if (e.method !== 8) return Buffer.alloc(0)
+  try {
+    // A slice of the deflate stream, flushed rather than finished. Deflate expands at most ~1032x, so 8 KiB
+    // in is under 9 MiB out (and capped there).
+    return inflateRawSync(data.subarray(0, Math.min(data.length, 8192)), { finishFlush: zlibConstants.Z_SYNC_FLUSH, maxOutputLength: 9 * 1024 * 1024 }).subarray(0, n)
+  } catch { return Buffer.alloc(0) }
+}
+
+/**
  * Read one entry's bytes, verified against its declared size and CRC.
  * @param {Buffer} buf
  * @param {ReturnType<typeof listZip>[number]} e
@@ -222,5 +237,6 @@ export function openZip(buf, limits = {}) {
       total += out.length
       return out
     },
+    peek: (e, n) => peekEntry(buf, e, n),
   }
 }
