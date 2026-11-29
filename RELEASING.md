@@ -28,6 +28,8 @@ npm trusted publishers are configured on a package that already exists, so the v
 
 After that, a release is: version-bump PR → tag → approve the workflow → approve the staged version with 2FA. No token exists anywhere.
 
+The release workflow enforces this gate: before building, it reads the check runs of the tagged commit (with a `checks: read` token) and refuses to continue unless every CI job succeeded (the test matrix, both sandbox jobs, hygiene, zizmor and both CodeQL analyses). It waits up to 20 minutes for checks that are still running. If you rename or add a job in `ci.yml`, `zizmor.yml` or `codeql.yml`, update the `REQUIRED_CHECKS` list in `release.yml`. Items 2 to 4 above remain manual.
+
 The release workflow also refuses a tag that points at a commit not on `main`, and a ruleset protects `v*` tags from being moved or deleted.
 
 ## Verifying a release

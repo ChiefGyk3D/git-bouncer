@@ -23,7 +23,45 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read # check out the tagged commit
+      checks: read # read the check runs of the tagged commit (the CI gate below)
     steps:
+      # The tagged commit must have passed the same checks RELEASING.md requires of main. The names below
+      # are the job names from ci.yml, zizmor.yml and codeql.yml; renaming a job there means updating this list.
+      - name: Tagged commit must have passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+          REQUIRED_CHECKS: >-
+            ["test (ubuntu-latest, node 22)","test (ubuntu-latest, node 24)",
+            "test (macos-latest, node 22)","test (macos-latest, node 24)",
+            "test (windows-latest, node 22)","test (windows-latest, node 24)",
+            "sandbox (docker)","sandbox (podman)","hygiene","zizmor",
+            "analyze (javascript-typescript)","analyze (actions)"]
+        run: |
+          # Poll (max 40 x 30 s = 20 min) in case the checks are still finishing. Fail at once on a bad result.
+          for attempt in $(seq 1 40); do
+            gh api --paginate "repos/$GH_REPO/commits/$RELEASE_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | {id, name, status, conclusion}' | jq -s . > runs.json
+            result="$(jq -r --argjson req "$REQUIRED_CHECKS" '
+              . as $runs
+              | [$req[] as $n | ([$runs[] | select(.name == $n)] | max_by(.id)) as $r
+                 | if $r == null then "pending:\($n) (not found)"
+                   elif $r.status != "completed" then "pending:\($n)"
+                   elif $r.conclusion == "success" then "ok"
+                   else "failed:\($n) (\($r.conclusion))" end]
+              | if any(startswith("failed:")) then "failed " + (map(select(startswith("failed:"))) | join(", "))
+                elif any(. != "ok") then "pending " + (map(select(. != "ok")) | join(", "))
+                else "ok" end' runs.json)"
+            case "$result" in
+              ok) echo "All required checks succeeded for $RELEASE_SHA"; exit 0 ;;
+              failed*) echo "::error::Tagged commit did not pass CI: $result"; exit 1 ;;
+              *) echo "Attempt $attempt/40: $result"; sleep 30 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for CI on $RELEASE_SHA"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
