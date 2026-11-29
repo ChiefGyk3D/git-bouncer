@@ -12,12 +12,24 @@ import path from 'node:path'
 const KILL_GRACE_MS = 500
 
 /**
+ * SystemRoot comes from the environment, which a hostile parent can shape. Accept only a plain
+ * drive-letter folder (C:\\Windows): absolute, no `..`, no UNC or relative form. Otherwise use the default.
+ */
+export function safeSystemRoot(value) {
+  const fallback = 'C:\\Windows'
+  if (typeof value !== 'string') return fallback
+  if (!/^[A-Za-z]:\\[^\\/:*?"<>|]+(?:\\[^\\/:*?"<>|]+)*\\?$/.test(value)) return fallback
+  if (!path.win32.isAbsolute(value) || value.split('\\').some(seg => seg === '..' || seg === '.')) return fallback
+  return value
+}
+
+/**
  * Windows: kill the child's whole tree with the system's own taskkill, started by absolute path and
  * from the System32 folder, so a taskkill.exe planted in the current folder (which can be the
  * scanned repo) or on PATH is never run. Exported with injectable spawn/env for the test.
  */
 export function killWindowsTree(child, { spawnFn = spawn, env = process.env } = {}) {
-  const system32 = path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32')
+  const system32 = path.win32.join(safeSystemRoot(env.SystemRoot), 'System32')
   try {
     // Argument array, no shell. /T kills the whole tree, /F forces it.
     spawnFn(path.win32.join(system32, 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { cwd: system32, shell: false, windowsHide: true, stdio: 'ignore' })
@@ -25,7 +37,13 @@ export function killWindowsTree(child, { spawnFn = spawn, env = process.env } = 
   } catch { child.kill('SIGKILL') }
 }
 
-/** Kill the child and, when it leads its own group (POSIX) or on Windows, everything it started. */
+/**
+ * Kill the child and, when it leads its own group (POSIX) or on Windows, everything it started.
+ *
+ * Boundary: the group kill reaches only descendants that stayed in the child's process group. One that
+ * starts a new session or group (setsid, a daemonizing tool) escapes it. run() still returns on time
+ * (the grace timer), but that process keeps running; container teardown is the real containment.
+ */
 function killTree(child, inherit) {
   if (process.platform === 'win32') { killWindowsTree(child); return }
   if (!inherit) { try { process.kill(-child.pid, 'SIGKILL'); return } catch { /* fall through */ } }

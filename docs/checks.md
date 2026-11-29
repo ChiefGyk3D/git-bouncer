@@ -184,6 +184,10 @@ The `.NET` coverage gaps (`DEP-NUGET-UNRESOLVED`, `DEP-NUGET-MISSING`, `DEP-NUGE
 | `DOTNET-BUILD-UNVERIFIED` | medium | The repo has a .NET build input (see [.NET projects](#net-projects-and-nuget-packages)). git-bouncer never calls a .NET build safe, so the result is never PASS: build and open it only in a throwaway environment. Shown as "? BUILD IT IN A SANDBOX" when it is the only coverage gap. Not a check that stopped early: a name check over the full file list, separate from the .NET analysis. |
 | `SCAN-FINDINGS-TRUNCATED` | info | More findings existed than the report lists (25 per rule, 400 total). The verdict already counts the listed ones. |
 
+## Timeouts and leftover processes
+
+When a command run by git-bouncer times out, it is killed together with everything it started that stayed in its process group (on Windows, with `taskkill /T /F`), and the call returns shortly after, even if a descendant still held the output pipes. A descendant that starts its own session or process group escapes that kill. The timeout still bounds git-bouncer, but that process may keep running, so tear the container or Codespace down when you are finished; that is the real containment.
+
 ## Adding a check
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#adding-a-detection). Every check needs a public write-up of the technique, a test that generates a minimal fixture, and a test proving a legitimate look-alike doesn't trigger it.

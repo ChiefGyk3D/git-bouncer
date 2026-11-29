@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { killWindowsTree, run, trustedPathDirs, which } from '../src/proc.js'
+import { killWindowsTree, run, safeSystemRoot, trustedPathDirs, which } from '../src/proc.js'
 
 const procModule = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'proc.js')).href
 
@@ -130,4 +130,43 @@ test('killWindowsTree starts taskkill by absolute System32 path with an args arr
   killed.length = 0
   killWindowsTree(child, { spawnFn: () => { throw new Error('x') }, env: {} })
   assert.deepEqual(killed, ['SIGKILL'])
+})
+
+test('killWindowsTree ignores a hostile SystemRoot and uses C:\\Windows', () => {
+  for (const bad of ['Windows', '.\\evil', '..\\evil', 'C:evil', '\\\\server\\share\\Windows', '//server/share', 'C:\\Windows\\..\\evil', 'C:\\..\\evil', 'C:\\.\\x', 'C:/Windows', '', '   ', 'C:\\Win|dows']) {
+    assert.equal(safeSystemRoot(bad), 'C:\\Windows', `SystemRoot ${JSON.stringify(bad)}`)
+    const calls = []
+    killWindowsTree({ pid: 1, kill() {} }, { spawnFn: (file, args, o) => { calls.push({ file, cwd: o.cwd }); return { on() {} } }, env: { SystemRoot: bad } })
+    assert.equal(calls[0].file, 'C:\\Windows\\System32\\taskkill.exe', `SystemRoot ${JSON.stringify(bad)}`)
+    assert.equal(calls[0].cwd, 'C:\\Windows\\System32')
+  }
+  assert.equal(safeSystemRoot(undefined), 'C:\\Windows')
+  assert.equal(safeSystemRoot('D:\\WinRoot'), 'D:\\WinRoot')
+  assert.equal(safeSystemRoot('C:\\WINDOWS'), 'C:\\WINDOWS')
+})
+
+test('run() timeout still returns on time when a descendant escapes into its own session (documented boundary)', { skip: process.platform === 'win32' && 'POSIX sessions' }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'bouncer-run-escape-'))
+  const pidFile = path.join(root, 'escaped.pid')
+  const escaped = []
+  t.after(() => {
+    for (const p of escaped) { try { process.kill(p, 'SIGKILL') } catch { /* gone */ } }
+    rmSync(root, { recursive: true, force: true })
+  })
+  // The descendant is detached (new session) but still holds the inherited pipes.
+  const top = `
+    const { spawn } = require('node:child_process')
+    const { writeFileSync } = require('node:fs')
+    const d = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit', detached: true })
+    writeFileSync(${JSON.stringify(pidFile)}, String(d.pid))
+    setInterval(() => {}, 1000)`
+  const script = path.join(root, 'top.js')
+  writeFileSync(script, top)
+  const started = Date.now()
+  const r = await run(process.execPath, [script], { timeoutMs: 1500 })
+  const elapsed = Date.now() - started
+  escaped.push(Number(readFileSync(pidFile, 'utf8')))
+  assert.equal(r.timedOut, true)
+  assert.ok(elapsed < 5000, `run() took ${elapsed} ms for a 1500 ms timeout`)
+  // Deliberately not asserting the escaped process dies: that is the documented boundary.
 })
