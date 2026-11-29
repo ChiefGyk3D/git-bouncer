@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Findings } from '../sandbox/scanner/findings.js'
 import { contentChecks } from '../sandbox/scanner/checks/content.js'
+import { dotnetChecks } from '../sandbox/scanner/checks/dotnet.js'
+import { fakeNuget } from './helpers/fake-nuget.js'
 import { chmod } from 'node:fs/promises'
 import path from 'node:path'
 import { fixture, j } from './helpers/fixture.js'
@@ -140,7 +142,15 @@ test('IOC snapshot: a wallet address, a C2 IP and a NuGet package from public re
     'src/y.js': `fetch("https://${j('166.88.', '134.75')}/0x/cls")\n`,
     'App.csproj': `<Project><ItemGroup><PackageReference Include="${j('VS_Builder.', 'MSBuildAnalyzer')}" Version="1.2.7" /></ItemGroup></Project>`,
   })
-  assert.equal(r.filter(f => f.id === 'IOC-MATCH' && f.severity === 'critical').length, 3, ids(r))
+  // The NuGet reference is matched by the .NET phase, from the parsed project file (1.1.0).
+  assert.equal(r.filter(f => f.id === 'IOC-MATCH' && f.severity === 'critical').length, 2, ids(r))
+  const fx = await fixture({ 'App.csproj': `<Project><ItemGroup><PackageReference Include="${j('VS_Builder.', 'MSBuildAnalyzer')}" Version="1.2.7" /></ItemGroup></Project>` })
+  try {
+    const f = new Findings()
+    const d = await dotnetChecks(fx.dir, f, { fetch: fakeNuget({}).fetch })
+    await d.cleanup()
+    assert.equal(f.toJSON().filter(x => x.id === 'IOC-MATCH' && x.severity === 'critical').length, 1, ids(f.toJSON()))
+  } finally { await fx.cleanup() }
 })
 
 test('IOC IPs must match exactly, not as part of a longer number', async () => {

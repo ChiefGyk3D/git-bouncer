@@ -19,6 +19,8 @@ import path from 'node:path'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
+import { decodeXml, decodeMsbuild, sniffEncoding } from '../xml.js'
+import { addDotnetFloor } from './dotnet-floor.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 // Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
@@ -37,7 +39,15 @@ const EXEC_NAMES = new Set(['makefile', 'gnumakefile', 'rakefile', 'gemfile', 'c
 // Data and markup: shown to people, parsed by programs, but not executed by themselves.
 const DATA_EXT = new Set(['json', 'jsonc', 'json5', 'toml', 'yml', 'yaml', 'html', 'htm', 'xml', 'md', 'mdx', 'txt', 'po', 'properties', 'csv', 'svg', 'ini', 'cfg', 'conf'])
 const SCRIPT_EXT = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'vue', 'svelte', 'py', 'pyw', 'rb', 'php', 'pl', 'sh', 'bash', 'zsh', 'fish', 'ps1', 'psm1', 'bat', 'cmd'])
-const MSBUILD_EXT = new Set(['csproj', 'vbproj', 'fsproj', 'props', 'targets', 'proj'])
+// MSBuild files by name: every *.*proj (.csproj, .sqlproj, .vcxproj, ...), .props/.targets/.projitems, and
+// the <project>.user file MSBuild imports after a project. (.NET review finding C5, 1.1.0.)
+const isMsbuildName = base => /\.[^./]*proj$|\.(props|targets|projitems)$|\.[^./]*proj\.user$/.test(base)
+
+/** Does contentChecks read this file as MSBuild (for MSBUILD-EXEC)? dotnet.js covers the files it doesn't. */
+export function coversMsbuild(base, text) {
+  const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : ''
+  return isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(text))
+}
 
 // Magic bytes for formats that malware has impersonated.
 const MAGIC = {
@@ -93,12 +103,12 @@ function executableKind(buf, ext) {
 
 const isLfsPointer = text => text.startsWith('version https://git-lfs.github.com/spec/v1')
 
-/** Decode bytes as text: UTF-16 when there's a BOM (MSBuild and PowerShell files often are), else UTF-8. */
-function decode(buf) {
-  if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2))
-  if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2))
-  return buf.toString('utf8')
-}
+/**
+ * Decode bytes as text the way .NET's XmlReader (and so MSBuild and NuGet) would: UTF-8/16/32 byte-order
+ * marks, BOM-less UTF-16/32 recognized by a leading "<", an XML encoding declaration, else UTF-8.
+ * (A UTF-32 file used to be read as UTF-16 and hid everything in it: .NET review finding C6.)
+ */
+export const decode = buf => decodeXml(buf).text
 
 // --- text patterns -----------------------------------------------------------------------
 
@@ -166,6 +176,71 @@ const DETACHED_NODE_REPL = /spawn\s*\(\s*['"`](process\.execPath|node)['"`]?\s*,
 // Plain "node -e" or "bash -c" isn't enough: lots of legitimate install scripts use them locally.
 export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iex|certutil|bitsadmin|mshta|nc|ncat)\b|https?:\/\/|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b|base64\s+(-d|--decode)|\batob\s*\(|\|\s*(ba|z|da)?sh\b)/i
 
+/**
+ * A URL to a program or archive: http(s)://...something.exe (or .dll .ps1 .zip .msi .bat .cmd). Token by
+ * token rather than one regex over the file: "[^\s]+\.exe" after every "http://" re-reads the rest of the
+ * token each time, which is quadratic on a file of "http://http://http://...".
+ */
+// Build steps that download, or fetch and run, code. Shared by MSBUILD-EXEC here and by the .NET checks in
+// dotnet.js (their PowerShell-script check adds a few PowerShell-only words), so the two can't drift apart.
+// Includes the one-step fetch-and-run tools (npx -y, dotnet dnx, pip install, node -e with a URL), PowerShell's
+// irm/iex and WebClient + Assembly.Load (1.1.0 review round 2, H6).
+export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|RestMethod|Expression)\b|\b(iwr|irm|iex)\b|\bcurl\b|\bwget\b|\bWebClient\b|Start-BitsTransfer|Reflection\.Assembly\]?\s*::\s*Load|\bAssembly\]?\s*::\s*Load(From|File)?\b|\bnpx(\.cmd)?\s+(?:-\S+\s+)*(-y|--yes)\b|\bdotnet(\.exe)?["']?\s+(dnx|tool\s+exec)\b|\bpip3?(\.exe)?\s+install\b|-m\s+pip\s+install\b|\b(node|python3?|ruby|perl|php)(\.exe)?["']?\s+(-e|-c|--eval)\b[^\n]{0,400}?\bhttps?\b)/i
+
+// Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
+export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
+
+/**
+ * A build file's text without its element names and <UsingTask TaskName="..."> values. Those name a task
+ * (MSBuild's own DownloadFile, Arcade's Microsoft.DotNet.Arcade.Sdk.DownloadFile): a download on its own is
+ * a build step, not fetch-and-run. What the steps' attributes and text say still counts, and dotnet.js
+ * links a download to a step that runs what it downloaded (real-repo rescan of 1.1.0: aspnetcore's
+ * WindowsHostingBundle/Product.targets).
+ */
+export function withoutTaskNames(text) {
+  return String(text).replace(/<\s*\/?\s*[A-Za-z_][\w.:-]*/g, '<').replace(/\bTaskName\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
+}
+
+/**
+ * MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more).
+ * A DLL or EXE an <Exec> runs makes it high only when that file is committed to the repo: one from a NuGet
+ * package (inspected on its own), from the build output or behind a property is medium here (real-repo
+ * rescan of 1.1.0: xunit runs ILRepack's DLL). `committed(path)` answers for repo-relative paths.
+ * @param {{rel?: string, committed?: (p: string) => boolean}} [opts]
+ */
+export function msbuildExecSeverity(text, { rel = '', committed = () => false } = {}) {
+  const t = withoutTaskNames(text)
+  const dl = FETCH_RUN.test(t) || urlToProgram(t) || MSBUILD_LOLBIN.test(t)
+  let localBinary = false
+  const dir = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel)
+  for (const m of String(text).matchAll(/<\s*Exec\b[^>]{0,400}?\bCommand\s*=\s*(?:"([^"]{0,4000})"|'([^']{0,4000})')/gi)) {
+    const cmd = (m[1] ?? m[2]).replace(/&quot;/g, '"').replace(/&apos;/g, '\'').replace(/&amp;/g, '&')
+    for (const t of cmd.matchAll(/[^\s"'<>|&;,()=]+\.(dll|exe)(?![\w.])/gi)) {
+      const tok = t[0].replace(/^[-/][A-Za-z]+:/, '').replace(/\\/g, '/')
+      if (/[$@%]\(|[*?]/.test(tok) || tok.startsWith('/') || /^[A-Za-z]:/.test(tok)) continue
+      const p = path.posix.normalize(dir ? `${dir}/${tok}` : tok)
+      if (!p.startsWith('../') && committed(p)) { localBinary = true; break }
+    }
+    if (localBinary) break
+  }
+  return { severity: dl || localBinary ? 'high' : 'medium', localBinary }
+}
+
+export function urlToProgram(text) {
+  for (const tok of String(text).split(/["'<\s]+/)) {
+    const m = /https?:\/\//i.exec(tok)
+    if (m && /.\.(exe|dll|ps1|zip|msi|bat|cmd)/i.test(tok.slice(m.index + m[0].length))) return true
+  }
+  return false
+}
+
+/** Package names in NuGet reference elements, read from raw text (dotnet.js uses it for files that aren't valid XML). */
+export function nugetRefNames(text) {
+  const out = []
+  for (const m of String(text).matchAll(/<\s*(?:PackageReference|PackageVersion|GlobalPackageReference|PackageDownload|package)\b[^>]{0,4000}?\b(?:Include|Update|id)\s*=\s*(?:"([^"]{1,200})"|'([^']{1,200})')/gi)) out.push(m[1] ?? m[2])
+  return out
+}
+
 const BIDI = /[\u202A-\u202E\u2066-\u2069]/g
 // Invisible characters by Unicode property, not a hand-made list (which always misses some).
 const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu
@@ -214,7 +289,7 @@ function lineOf(text, index) {
 }
 
 function kindOf(ext, base) {
-  if (EXEC_EXT.has(ext) || EXEC_NAMES.has(base) || base.endsWith('.csproj.user') || base.endsWith('.vbproj.user')) return 'exec'
+  if (EXEC_EXT.has(ext) || EXEC_NAMES.has(base) || isMsbuildName(base)) return 'exec'
   if (DATA_EXT.has(ext)) return 'data'
   return 'other'
 }
@@ -292,7 +367,7 @@ function pthRunsImport(text) {
   return false
 }
 
-function patternChecks(rel, text, ext, base, kind, findings) {
+function patternChecks(rel, text, ext, base, kind, findings, committed = () => false) {
   const isScript = SCRIPT_EXT.has(ext)
   const lines = text.split('\n')
   // "Minified" is judged by content, never by path: an attacker can name any folder dist/.
@@ -387,15 +462,15 @@ function patternChecks(rel, text, ext, base, kind, findings) {
   }
 
   // MSBuild runs targets on every build (the fake .NET take-home tests).
-  const isMsbuild = MSBUILD_EXT.has(ext) || base.endsWith('.csproj.user') || base.endsWith('.vbproj.user') || (ext === 'xml' && /<Project[\s>]/.test(text))
-  if (isMsbuild && /<\s*(Exec|UsingTask)\b/i.test(text)) {
-    const dl = /(DownloadFile|Invoke-WebRequest|curl|wget|https?:\/\/[^"<\s]+\.(exe|dll|ps1|zip))/i.test(text)
-    const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
+  // Build events count too: PreBuildEvent/PostBuildEvent properties, and C++ projects' item-metadata
+  // events and CustomBuild commands (the 2021 ZINC .vcxproj ran a DLL from its PreBuildEvent).
+  if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|CustomBuildStep|CustomBuild)\b/i.test(text)) {
+    const { severity, localBinary } = msbuildExecSeverity(text, { rel, committed })
     findings.add({
-      id: 'MSBUILD-EXEC', severity: dl || localBinary ? 'high' : 'medium', file: rel,
-      evidence: (text.match(/<\s*(Exec|UsingTask)\b[^>]{0,160}/i) || [''])[0],
+      id: 'MSBUILD-EXEC', severity, file: rel,
+      evidence: (text.match(/<\s*(Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|CustomBuildStep|CustomBuild)\b[^>]{0,160}/i) || [''])[0],
       title: localBinary ? 'Build file runs a committed program on every build' : 'Build file runs commands or loads custom tasks',
-      detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`. The fake .NET take-home repos ran a DLL after every build this way.',
+      detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`, and in the design-time builds Visual Studio, Rider and VS Code\'s C# Dev Kit run as soon as the project is opened. The fake .NET take-home repos ran a DLL after every build this way.',
     })
   }
   if (base === 'directory.build.rsp' || ext === 'rsp') {
@@ -505,6 +580,12 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
   const unreadable = []
   const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
+  // Any .NET build input: never PASS (dotnet-floor.js). A name check over this listing, so it doesn't
+  // depend on dotnet.js at all.
+  addDotnetFloor(findings, files, { root })
+  // Committed files, by folded path: is the program an MSBuild <Exec> runs one the repo ships?
+  const folded = new Set(files.map(f => foldPath(f)))
+  const committed = p => folded.has(foldPath(p))
 
   for (const rel of files) {
     const abs = path.join(root, rel)
@@ -556,8 +637,8 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     stats.bytes += buf.length
     stats.scanned++
 
-    const utf16 = (buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)
-    const binary = !utf16 && buf.subarray(0, 8000).includes(0)
+    const wide = /^utf-(16|32)/.test(sniffEncoding(buf) ?? '') // UTF-16/32 text is full of NUL bytes
+    const binary = !wide && buf.subarray(0, 8000).includes(0)
     if (binary && binaryChecks(rel, buf, ext, findings)) continue
     const head = buf.toString('latin1', 0, 80)
 
@@ -580,7 +661,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
     // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
     if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
-    const text = decode(buf)
+    // MSBuild reads its files as UTF-8 unless they start with a byte-order mark, whatever their XML
+    // declaration says; read them the same way (1.1.0 review round 2, C1).
+    const text = isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(decodeMsbuild(buf).text)) ? decodeMsbuild(buf).text : decode(buf)
     if (isLfsPointer(text)) {
       lfs++
       if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
@@ -594,15 +677,10 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
         title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
         detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
     }
-    if (MSBUILD_EXT.has(ext) || base === 'packages.config' || base.endsWith('.csproj.user')) {
-      for (const m of text.matchAll(/<\s*(?:PackageReference|package)\b[^>]{0,400}?(?:Include|id)\s*=\s*"([^"]{1,200})"/gi)) {
-        const c = ioc.nuget.get(m[1].toLowerCase())
-        if (c) findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(text, m.index), evidence: `NuGet package: ${m[1]}`,
-          title: `References a known-malicious NuGet package (${c.campaign})`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
-      }
-    }
+    // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
+    // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
     unicodeChecks(rel, text, kind, findings)
-    patternChecks(rel, text, ext, base, kind, findings)
+    patternChecks(rel, text, ext, base, kind, findings, committed)
   }
   if (lfs) {
     findings.add({ id: 'LFS-POINTERS', severity: 'info', title: `${lfs} file(s) are stored in Git LFS`,

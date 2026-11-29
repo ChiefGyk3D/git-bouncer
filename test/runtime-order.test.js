@@ -10,7 +10,7 @@ const sink = () => ({ text: '', write(s) { this.text += s } })
 const idCheck = async () => ({ findings: [], facts: {}, complete: true })
 const frame = nonce => {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
-    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dependencies: 1 }, findings: [] }
+    packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings: [] }
   return `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify(report)}\n-----END BOUNCER REPORT ${nonce}-----\n`
 }
 const stub = (name, ok, log) => ({

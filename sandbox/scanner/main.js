@@ -18,6 +18,7 @@ import { hardenedClone, gitChecks, validateCloneInput } from './clone.js'
 import { contentChecks } from './checks/content.js'
 import { autorunChecks } from './checks/autorun.js'
 import { dependencyChecks } from './checks/deps.js'
+import { dotnetChecks } from './checks/dotnet.js'
 import { IOC_SNAPSHOT_DATE } from './checks/iocs.js'
 import { run } from './proc.js'
 
@@ -124,10 +125,22 @@ async function main() {
   report.stats = await timed('content', () => contentChecks(values.dir, findings))
   log('auto-run checks')
   await timed('autorun', () => autorunChecks(values.dir, findings))
+  // .NET (1.1.0): project files as text, NuGet packages downloaded from nuget.org and read as data.
+  // Before the npm install, so the walk sees only what the repo committed; its resolved packages go
+  // to the OSV check below as one more lockfile.
+  log('.NET checks')
+  const dotnet = await timed('dotnet', () => dotnetChecks(values.dir, findings))
   log('dependency checks')
-  report.packageManager = await timed('dependencies', () => dependencyChecks(values.dir, findings, {
-    osvBin: values.osv, osvConfig: values['osv-config'], skipInstall: values['skip-install'],
-  }))
+  try {
+    report.packageManager = await timed('dependencies', () => dependencyChecks(values.dir, findings, {
+      osvBin: values.osv, osvConfig: values['osv-config'], skipInstall: values['skip-install'],
+      extraLockfiles: dotnet.osvLockfile ? [dotnet.osvLockfile] : [],
+    }))
+  } finally { await dotnet.cleanup() }
+  if (dotnet.found) {
+    report.packageManager.dotnet = true
+    if (report.packageManager.kind === 'none') report.packageManager.kind = 'dotnet'
+  }
 }
 
 try {
