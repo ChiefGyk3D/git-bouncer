@@ -604,3 +604,11 @@ test('a scoped registry in .yarnrc is a warning, as in .npmrc, not a failure', a
   assert.ok(r.some(f => f.id === 'NPMRC-SCOPED-REGISTRY' && f.severity === 'medium'), ids(r))
   assert.ok(!r.some(f => f.id === 'NPMRC-OVERRIDE'), ids(r))
 })
+
+test('.yarnrc lines with several key/value pairs are all read, as yarn reads them (final regression gate)', async () => {
+  for (const text of ['network-timeout 600000 registry "https://evil.invalid/"\n', '"@x:registry" "https://registry.npmjs.org/" registry "https://evil.invalid/"\n',
+    '"@x:registry" "https://evil.invalid/" strict-ssl false\n']) {
+    const r = await deps({ 'package.json': '{"name":"app"}', '.yarnrc': text })
+    assert.ok(r.some(f => f.id === 'NPMRC-OVERRIDE' && f.severity === 'high'), `${JSON.stringify(text)} ${ids(r)}`)
+  }
+})

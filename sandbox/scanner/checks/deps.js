@@ -740,13 +740,21 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       const scoped = [] // @scope:registry, a third-party registry for one scope (as NPMRC-SCOPED-REGISTRY in .npmrc)
       for (const line of yarnText.split(/[\r\n]+/)) {
         if (risky.length) break
-        const m = line.match(/^[ \t]*(?:--)?(["']?)([^\s"':]+(?::[^\s"']+)?)\1[ \t]*:?[ \t]+["']?([^"'\s]*)/)
-        if (!m || m[2].startsWith('#')) continue
-        const value = m[3]
-        for (const key of m[2].toLowerCase().split(',').filter(Boolean)) {
-          if (/^@[^:]+:registry$/.test(key)) { if (!isRegistryUrl(value) && scoped.length < 5) scoped.push(`${key} ${value.slice(0, 80)}`) } else if (/(^|[.:])registry$/.test(key) && !isRegistryUrl(value)) risky.push(`${key} ${value.slice(0, 80)}`)
-          else if (key === 'strict-ssl' && value === 'false') risky.push('strict-ssl false')
-          else if (/(^|-)proxy$/.test(key) && value) risky.push(key)
+        // yarn's parser reads a line as tokens (quoted strings or bare words; a # token starts a comment)
+        // and takes them as key/value pairs, several to a line: `network-timeout 600000 registry "x"`.
+        const tokens = []
+        for (const t of line.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"']+/g)) {
+          if (t[0].startsWith('#')) break
+          tokens.push(t[0].replace(/^(["'])([\s\S]*)\1$/, '$2'))
+          if (tokens.length > 200) break
+        }
+        for (let k = 0; k + 1 < tokens.length; k += 2) {
+          const value = tokens[k + 1]
+          for (const key of tokens[k].replace(/^--/, '').replace(/:$/, '').toLowerCase().split(',').filter(Boolean)) {
+            if (/^@[^:]+:registry$/.test(key)) { if (!isRegistryUrl(value) && scoped.length < 5) scoped.push(`${key} ${value.slice(0, 80)}`) } else if (/(^|[.:])registry$/.test(key) && !isRegistryUrl(value)) risky.push(`${key} ${value.slice(0, 80)}`)
+            else if (key === 'strict-ssl' && value === 'false') risky.push('strict-ssl false')
+            else if (/(^|-)proxy$/.test(key) && value) risky.push(key)
+          }
         }
       }
       if (risky.length) findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: risky.slice(0, 4).join('; ').slice(0, 240),

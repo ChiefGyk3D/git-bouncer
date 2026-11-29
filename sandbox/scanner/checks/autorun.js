@@ -43,9 +43,11 @@ const pushAll = (target, items) => { for (const x of items) target.push(x) }
 // A regex engine error counts as a match.
 const DOWNLOADER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/gi
 const POWERSHELL = /powershell|pwsh/gi
+// A curl/wget output flag: -o, -O, combined short flags ending in o (-fsSLo, -qO), --output, --output-document
+const OUTPUT_FLAG = /(^|\s)(-[a-zA-Z]{0,12}[oO]|--output(-document)?)(?=[\s=]|$)/
 const BASE64 = /base64/gi
 const ANYWHERE = /\b(iex|Invoke-Expression)\b|\batob\s*\(/i // 1.0.0
-const NEAR_SHELL = /^[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // 1.0.0, after the downloader
+const NEAR_SHELL = /^[^\n]{0,400}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // 1.0.0's shape (it looked 300 characters ahead; earlier 1.0.1 candidates 400)
 const DECODE_NEAR = /^\s+(-d|--decode)/i // 1.0.0, after "base64"
 const RUN_KEYWORD = /(?=(chmod|\bsh\b|bash|node|python))/gi // 1.0.0's keyword after curl -o, every start position
 const SUDO = '(sudo(\\s-[\\w-]{1,32}){0,8}\\s)?(\\/(usr\\/)?(local\\/)?bin\\/)?(env\\s)?'
@@ -118,7 +120,7 @@ export function fetchAndRun(raw, { wide = true } = {}) {
     for (const m of text.matchAll(POWERSHELL)) {
       if (tooMany()) return true
       const end = m.index + m[0].length
-      if (m[0].toLowerCase() === 'powershell' && end >= psReadTo) {
+      if (end >= psReadTo) {
         const r = encodedNear(text, end)
         if (r === true) return true
         psReadTo = r
@@ -155,6 +157,15 @@ export function fetchAndRun(raw, { wide = true } = {}) {
       lineDone = nl === -1 ? text.length : nl
       const rest = text.slice(start, lineDone)
       if (FAR_SHELL.test(rest) || INTERPRETER.test(rest)) return true
+      // A download saved with -o (or -fsSLo, -qO, --output) and chmod/sh/bash/node/python anywhere later on
+      // the line, from the first curl/wget on it, whatever downloader came first: a long URL can't hide it.
+      const line = text.slice(m.index, lineDone)
+      const cw = line.search(/\b(curl|wget)\b/i)
+      if (cw !== -1) {
+        const after = line.slice(cw)
+        const o = after.search(OUTPUT_FLAG)
+        if (o !== -1 && SAVED_THEN_RUN.test(after.slice(o + 2))) return true
+      }
       if (nl !== -1 && /(\||&&)\s?$/.test(rest) && NEXT_LINE_SHELL.test(text.slice(nl, nl + 200))) return true
     }
     return false
@@ -170,7 +181,12 @@ function commandStrings(v) {
   while (stack.length && out.length < 100_000) {
     const x = stack.pop()
     if (typeof x === 'string') out.push(x)
-    else if (Array.isArray(x)) for (const y of x) stack.push(y)
+    else if (Array.isArray(x)) {
+      // An exec-form command (["pwsh", "-NoProfile", "-EncodedCommand", "..."]) is one command: judge it
+      // joined, as well as each part.
+      if (x.length && x.every(y => typeof y === 'string')) out.push(x.join(' '))
+      for (const y of x) stack.push(y)
+    }
     else if (x && typeof x === 'object') for (const y of Object.values(x)) stack.push(y)
   }
   return out

@@ -12,7 +12,7 @@
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
-import { lstat, rm, writeFile, readdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, rm, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
 import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
@@ -179,11 +179,20 @@ export function lockfileNotRegistryOnly(text) {
 /** The repo's lockfile npm ci would use, read as text; undefined when it is not a plain file or too large. */
 async function readRepoLockfile(dest) {
   for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) { // npm prefers the shrinkwrap
+    // `dest` is the folder this run just created and verified; `name` is a constant. Read through one
+    // handle opened without following links (checkout writes links as plain files anyway), so the file
+    // that is checked is the file that is read.
     const file = path.join(dest, name)
     const st = await lstat(file).catch(() => null)
     if (!st) continue
-    if (!st.isFile() || st.size > 64 * 1024 * 1024) return undefined
-    return readFile(file, 'utf8')
+    if (!st.isFile()) return undefined
+    let fh
+    try { fh = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)) } catch { return undefined }
+    try {
+      const now = await fh.stat()
+      if (!now.isFile() || now.size > 64 * 1024 * 1024) return undefined
+      return await fh.readFile('utf8')
+    } finally { await fh.close() }
   }
   return null
 }
