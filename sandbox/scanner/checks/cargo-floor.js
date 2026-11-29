@@ -67,7 +67,7 @@ const PROC = /proc[-_\s]*macro/i
  */
 export function readCargoToml(text) {
   const r = { buildKey: false, procMacro: false, unreadable: false }
-  const t = String(text).replace(/^﻿/, '')
+  const t = String(text).replace(new RegExp('^' + String.fromCharCode(0xFEFF)), '')
   if (ODD.test(t)) { r.unreadable = true; return r }
   let table = ''
   let pending = null // a multi-line value: { full, text, tri }

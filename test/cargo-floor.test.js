@@ -91,7 +91,7 @@ const MORE = {
   'a manifest line that is not a key, header or comment': { 'Cargo.toml': `${PKG}this is not toml\n`, 'src/main.rs': MAIN },
   'an unterminated multi-line value': { 'Cargo.toml': `${PKG}deps = [\n "a",\n`, 'src/main.rs': MAIN },
   'a Unicode line separator in the manifest': { 'Cargo.toml': `${PKG}# note${LS}build = "b.rs"\n`, 'src/main.rs': MAIN },
-  'a NUL byte (UTF-16 manifest)': { 'Cargo.toml': Buffer.from(`﻿${PKG}`, 'utf16le'), 'src/main.rs': MAIN },
+  'a NUL byte (UTF-16 manifest)': { 'Cargo.toml': Buffer.from(`${String.fromCharCode(0xFEFF)}${PKG}`, 'utf16le'), 'src/main.rs': MAIN },
   'bytes that are not UTF-8': { 'Cargo.toml': Buffer.concat([Buffer.from(PKG), Buffer.from([0xff, 0xfe, 0x80, 0x0a])]), 'src/main.rs': MAIN },
 }
 for (const [name, files] of Object.entries(MORE)) {
