@@ -463,7 +463,7 @@ const MAX_OSV_LOCKFILES = 100
 export const OSV_ARGS = (osvConfig, lockfile) => ['scan', 'source', '--format', 'json', '--no-resolve', '--config', osvConfig, '-L', osvLockfileArg(lockfile)]
 
 /** osv-scanner, one lockfile per run (one bad file can't sink the rest), always with OUR config file. */
-async function osvChecks(root, lockfiles, findings, { osvBin, osvConfig }) {
+async function osvChecks(root, lockfiles, findings, { osvBin, osvConfig, required = new Set() }) {
   if (!lockfiles.length) return { ran: false, reason: 'no lockfiles or manifests found' }
   const malware = []
   const vulnPkgs = new Map()
@@ -474,7 +474,10 @@ async function osvChecks(root, lockfiles, findings, { osvBin, osvConfig }) {
     const r = await run(osvBin, OSV_ARGS(osvConfig, l), { cwd: root, timeoutMs: 5 * 60 * 1000 })
     let data = null
     if (r.code === 0 || r.code === 1) { try { data = JSON.parse(r.stdout) } catch { data = null } }
-    if (r.code === 128) { ok++; continue } // "no packages found" in this file
+    // "No packages found" in this file. Not for a lockfile git-bouncer wrote itself (the .NET checks' NuGet
+    // lockfile always lists packages): osv-scanner not reading it is a failure (1.1.0 release audit, L7).
+    if (r.code === 128 && !required.has(l)) { ok++; continue }
+    if (r.code === 128) { failed.push(l); continue }
     if (!data) { failed.push(l); continue }
     ok++
     for (const res of data.results || []) {
@@ -1195,7 +1198,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
           : '--extra-index-url is the classic "dependency confusion" setup: pip may pick a same-named package from whichever index offers the higher version.' })
     }
   }
-  pm.osv = await osvChecks(root, lockfiles, findings, { osvBin, osvConfig })
+  pm.osv = await osvChecks(root, lockfiles, findings, { osvBin, osvConfig, required: new Set(extraLockfiles) })
   if (!pm.osv.ran && pkg && !skipInstall && lockfiles.length === 0) {
     findings.add({ id: 'DEP-OSV-UNAVAILABLE', severity: 'medium', title: 'Known-malware check had nothing to check',
       detail: 'No lockfile could be read or generated, so dependencies were not checked against the known-malware database.' })

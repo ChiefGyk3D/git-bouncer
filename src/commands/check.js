@@ -235,7 +235,7 @@ export async function check(cmd, deps) {
     // 4. Clone: ask before anything touches this machine.
     out.line()
     if (dotnetOnly && report && report.status === 'ok') {
-      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
+      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
     } else if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }

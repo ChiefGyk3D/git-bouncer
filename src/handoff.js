@@ -17,6 +17,7 @@ import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
+import { DOTNET_FLOOR_ID } from '../sandbox/scanner/findings.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
 // path, no fsmonitor, no aliases), plus explicit hardening on every command.
@@ -233,11 +234,20 @@ const STEERING_FILES = ['.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.p
  * git-bouncer never restores or builds .NET projects itself.
  * @returns {string|null}
  */
-export function dotnetHandoffNote(pm) {
-  if (!pm || (pm.kind !== 'dotnet' && pm.dotnet !== true)) return null
+export function dotnetHandoffNote(pm, findings = []) {
+  // Whenever the .NET floor fired, not only when dotnet.js found a project (a global.json, a NuGet-pulling
+  // script or a file-based app is enough; 1.1.0 release audit, L4).
+  const floor = Array.isArray(findings) && findings.some(f => f?.id === DOTNET_FLOOR_ID)
+  if (!floor && (!pm || (pm.kind !== 'dotnet' && pm.dotnet !== true))) return null
   return 'This is a .NET project. `dotnet restore`, `dotnet build`, and opening it in Visual Studio, Rider or VS Code\'s C# Dev Kit all run MSBuild, ' +
     'which runs the build steps in the project and in its NuGet packages (the scan listed any it found), and can run code in ways no static check fully sees. ' +
     'git-bouncer never calls a .NET build safe and does not restore or build it for you: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).'
+}
+
+/** Submodules weren't fetched or checked: bringing them in brings in unchecked code (1.1.0 release audit, L5). */
+export function submoduleHandoffNote(findings) {
+  if (!Array.isArray(findings) || !findings.some(f => f?.id === 'GIT-SUBMODULES')) return null
+  return 'This repo has git submodules, which were not fetched or checked. `git submodule update --init` (or `git clone --recurse-submodules`) would bring in code git-bouncer did not check: check each submodule\'s repository with git-bouncer first.'
 }
 
 /** The install command for npm, the one package manager the sandbox actually runs. Constant arguments only. */
@@ -380,8 +390,10 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     // Dependencies: only npm, only when the sandbox installed the same tree, and only when nothing in the
     // repo could steer the package manager. Everything else gets clear instructions instead.
     const pm = report.packageManager
-    const dotnet = dotnetHandoffNote(pm)
+    const dotnet = dotnetHandoffNote(pm, findings)
     if (dotnet) out.note(dotnet)
+    const sub = submoduleHandoffNote(findings)
+    if (sub) out.note(sub)
     if (pm && pm.kind === 'dotnet') return { dest, installed: false, ignoreScripts: null, manual: null }
     if (!install || !pm || pm.kind === 'none') return { dest, installed: false, ignoreScripts: null, manual: null }
     const present = new Set((await readdir(dest)).map(n => n.toLowerCase()))

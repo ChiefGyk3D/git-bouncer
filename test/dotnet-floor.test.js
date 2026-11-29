@@ -115,7 +115,7 @@ async function run(args, findings) {
 test('a clean .NET repo: INCOMPLETE (exit 2), said as "build it in a sandbox", never "did not finish"', async () => {
   const r = await run(['scan', 'owner/repo', '--no-snyk'], [FLOOR])
   assert.equal(r.code, EXIT.ERROR)
-  assert.match(r.err, /BUILD IT IN A SANDBOX\s+No red flags found, but git-bouncer never calls a \.NET build safe\./)
+  assert.match(r.err, /BUILD IT IN A SANDBOX\s+No known red flags, but git-bouncer never calls a \.NET build safe\./)
   assert.doesNotMatch(r.err, /did not finish/)
   const w = await run(['scan', 'owner/repo', '--no-snyk'], [FLOOR, { id: 'DEP-NUGET-BUILD-HOOK', severity: 'medium', title: 'runs a program' }])
   assert.match(w.err, /BUILD IT IN A SANDBOX\s+Look at the warnings above first; git-bouncer never calls a \.NET build safe\./)
@@ -145,7 +145,7 @@ test('--json: verdict "incomplete" with the floor finding, nothing else changed'
 
 test('clone: before the (default-no) prompt, the .NET note says why, and the after-clone note agrees', async () => {
   const r = await run(['clone', 'owner/repo', 'dest', '--no-snyk'], [FLOOR])
-  assert.match(r.err, /Nothing bad was found\. Because this is a \.NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment/)
+  assert.match(r.err, /Nothing known-bad was found\. Because this is a \.NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment/)
   assert.doesNotMatch(r.err, /Some checks couldn't finish/)
   assert.match(r.err, /Not cloned/)
   const note = dotnetHandoffNote({ kind: 'dotnet' })

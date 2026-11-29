@@ -49,7 +49,7 @@ export function createOutput(stream = process.stderr) {
         warn: c.yellow(c.bold('\u25B2 WARNING')) + c.yellow('  Nothing that clearly attacks you, but look at the warnings above first.'),
         fail: c.red(c.bold('✖ TURNED AWAY')) + c.red('  This repo shows signs it could attack your machine.'),
         incomplete: dotnet === 'clean'
-          ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow('  No red flags found, but git-bouncer never calls a .NET build safe.')
+          ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow('  No known red flags, but git-bouncer never calls a .NET build safe.')
           : dotnet === 'warnings'
             ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow('  Look at the warnings above first; git-bouncer never calls a .NET build safe.')
             : c.yellow(c.bold('? INCOMPLETE')) + c.yellow('  The pat-down did not finish, so this is not a clean result.'),
