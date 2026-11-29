@@ -232,3 +232,8 @@ test('lockfiles over 16 MiB and images in config folders are not newly treated a
   assert.ok(!r.some(f => f.id === 'SCAN-LARGE-CODE-FILE' && f.file === 'package-lock.json'), ids(r))
   assert.ok(!r.some(f => f.id === 'LFS-CODE' && f.file === '.vscode/icon.png'), ids(r))
 })
+
+test('files named like Object properties (x.constructor, x.__proto__, x.toString) do not crash the scan', async () => {
+  const r = await scan({ 'a.constructor': 'x', 'b.__proto__': 'x', 'c.toString': 'x', 'd.hasOwnProperty': 'x' })
+  assert.ok(Array.isArray(r))
+})

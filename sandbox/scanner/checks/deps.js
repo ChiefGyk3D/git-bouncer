@@ -42,7 +42,6 @@ const DANGEROUS_NPMRC = new Map([
   ['https-proxy', 'routes npm traffic through a different server'],
   ['userconfig', 'makes npm load another file (from the repo) as your user config, with any of these settings in it'],
   ['globalconfig', 'makes npm load another file (from the repo) as its global config, with any of these settings in it'],
-  ['cache', 'keeps npm\'s package cache in a folder the repo chooses'],
   ['replace-registry-host', 'stops npm from rewriting lockfile download URLs to the registry'],
 ])
 
@@ -714,24 +713,41 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
     // Yarn configs are matched on any mention of the dangerous keys, after decoding the escapes YAML and
     // yarn's own format allow ("yarn\\u0050ath", quoted keys, flow mappings): an exact line shape is easy
     // to write around, and these keys have no harmless use worth a false negative.
-    // A backslash at the end of a line inside a YAML double-quoted key joins it to the next line
-    // ("yarn\<newline>  Path" is yarnPath), so those are joined first.
-    const yarnText = text.replace(/\\\r?\n[ \t]*/g, '').replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_, x, u, w) => {
-      const cp = Number.parseInt(x ?? u ?? w, 16)
-      return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
-    })
-    const lineOf = re => { const m = re.exec(yarnText); return m ? yarnText.slice(m.index, m.index + 160).split(/[\r\n]/)[0].trim() : null }
+    // In YAML, a backslash at the end of a line inside a double-quoted key joins it to the next line
+    // ("yarn\<newline>  Path" is yarnPath), so for .yarnrc.yml those are joined first.
+    const yarnText = (lower === '.yarnrc.yml' ? text.replace(/\\\r?\n[ \t]*/g, '') : text)
+      .replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_, x, u, w) => {
+        const cp = Number.parseInt(x ?? u ?? w, 16)
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+      })
+    /** The line a match is on, from the match itself (never empty when there is a match). */
+    const lineOf = re => {
+      const m = re.exec(yarnText)
+      if (!m) return null
+      return yarnText.slice(m.index, m.index + 200).replace(/^\s+/, '').split(/[\r\n]/)[0] || m[0].trim() || '(found)'
+    }
     if (lower === '.yarnrc') {
-      // Yarn classic: `yarn-path "./x.js"` (or yarnPath) makes every yarn command run that file.
+      // Yarn classic: `yarn-path "./x.js"` (or yarnPath) makes every yarn command run that file. Any mention
+      // counts, even in a comment: there's no harmless reason to write it.
       const yp = lineOf(/yarn-?path/i)
       if (yp) findings.add({ id: 'YARN-PATH', severity: 'high', file: rc, evidence: yp.slice(0, 120),
         title: 'Running yarn here executes a JavaScript file from the repo',
         detail: '`yarn-path` in .yarnrc makes every yarn command (even `yarn --version`) run this file instead of Yarn.' })
-      // .yarnrc settings that send downloads elsewhere or switch off TLS checks, as in .npmrc.
+      // Settings that send downloads elsewhere or switch off TLS checks, read line by line the way yarn's
+      // parser reads them: an optional "--", quotes, "key value" or "key: value", several keys joined by
+      // commas, and comment lines skipped.
       const risky = []
-      for (const m of yarnText.matchAll(/(^|[\s"'])registry["']?[ \t]+["']?([^"'\s]*)/gim)) if (!isRegistryUrl(m[2])) risky.push(`registry ${m[2].slice(0, 80)}`)
-      if (/(^|[\s"'])strict-ssl["']?[ \t]+["']?false/im.test(yarnText)) risky.push('strict-ssl false')
-      if (/(^|[\s"'])(https-)?proxy["']?[ \t]+["']?[^"'\s]/im.test(yarnText)) risky.push('proxy')
+      for (const line of yarnText.split(/[\r\n]+/)) {
+        if (risky.length) break
+        const m = line.match(/^[ \t]*(?:--)?(["']?)([^\s"':]+(?::[^\s"']+)?)\1[ \t]*:?[ \t]+["']?([^"'\s]*)/)
+        if (!m || m[2].startsWith('#')) continue
+        const value = m[3]
+        for (const key of m[2].toLowerCase().split(',').filter(Boolean)) {
+          if (/(^|[.:])registry$/.test(key) && !isRegistryUrl(value)) risky.push(`${key} ${value.slice(0, 80)}`)
+          else if (key === 'strict-ssl' && value === 'false') risky.push('strict-ssl false')
+          else if (/(^|-)proxy$/.test(key) && value) risky.push(key)
+        }
+      }
       if (risky.length) findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: risky.slice(0, 4).join('; ').slice(0, 240),
         title: `Project ${rc} changes where yarn downloads from, or turns off TLS checks`,
         detail: 'Yarn reads this file automatically in the project folder. It was moved aside inside the sandbox; on your machine it would apply.' })
@@ -782,6 +798,7 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       }
       if (bare === 'registry' && /^https:\/\/registry\.npmjs\.org\/?$/.test(value)) continue
       if (bare === 'strict-ssl' && value === 'true') continue
+      if (bare === 'replace-registry-host' && value === 'npmjs') continue // the default
       if (bare === 'registry' && key.startsWith('@')) { scoped.push(`${key}=${value}`); continue }
       if (DANGEROUS_NPMRC.has(bare)) risky.push(`${key} (${DANGEROUS_NPMRC.get(bare)})`)
     }

@@ -319,3 +319,70 @@ test('dev container mounts are compared after normalizing the path, and an anony
   const anon = await scanFiles({ '.devcontainer/devcontainer.json': JSON.stringify({ image: 'x', runArgs: ['-v', '/Users'] }) })
   assert.ok(!anon.some(f => f.id === 'AUTORUN-DEVCONTAINER-MOUNTS'), ids(anon))
 })
+
+// fetchAndRun must never miss what 1.0.0 caught. This is 1.0.0's regex, built from parts so this file
+// doesn't contain the patterns it tests, used as a reference on many generated commands.
+const LEGACY_FETCH_AND_RUN = new RegExp([
+  `(\\b(${j('cu', 'rl')}|${j('wg', 'et')}|iwr|Invoke-WebRequest|Invoke-RestMethod)\\b[^\\n]{0,300}?(\\||;|&&)\\s*(sudo\\s+)?(ba|z|da|k)?sh\\b`,
+  '\\b(iex|Invoke-Expression)\\b', 'powershell(\\.exe)?\\s+(-\\w+\\s+)*-(e|enc|encodedcommand)\\b', 'base64\\s+(-d|--decode)', '\\batob\\s*\\(',
+  `\\b(${j('cu', 'rl')}|${j('wg', 'et')})\\b[^\\n]{0,200}?-o\\s*\\S+[^\\n]{0,80}?(chmod|\\bsh\\b|bash|node|python))`].join('|'), 'i')
+
+test('everything 1.0.0 recognized as download-and-run is still recognized, alone or in joined text', () => {
+  const dl = [j('cu', 'rl'), j('wg', 'et'), 'iwr', 'Invoke-WebRequest', 'Invoke-RestMethod', 'CURL']
+  const urls = ['https://x.invalid/i.sh', '-fsSL https://x.invalid/a', `"x.invalid/p?${'a'.repeat(250)}"`]
+  const glue = [' | ', '|', ' ; ', ' && ', ' |   ', ' |\n', ' |\n\n   ', ' &&\n ']
+  const shells = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'sudo sh', 'sudo  bash', 'Bash', 'SH -s']
+  const inputs = []
+  for (const d of dl) for (const u of urls) for (const g of glue) for (const sh of shells) inputs.push(`${d} ${u}${g}${sh}`)
+  for (const d of [j('cu', 'rl'), j('wg', 'et')]) for (const kw of ['chmod +x /tmp/x', 'sh /tmp/x', 'bash x', 'node x.js', 'python x.py']) {
+    inputs.push(`${d} -s -o /tmp/x https://x.invalid/a && ${kw}`, `${d} -o/tmp/x https://x.invalid/a; ${kw}`, `${d} -O https://x.invalid/a ${'z'.repeat(50)} ${kw}`)
+  }
+  inputs.push('echo aGk= | base64 -d | sh', 'base64  --decode x', 'BASE64 -D x', 'powershell -enc AAAA', 'powershell.exe -NoProfile -W Hidden -EncodedCommand AAAA',
+    'iex (New-Object Net.WebClient).DownloadString("x")', 'Invoke-Expression $x', `${j('ev', 'al')}(${j('at', 'ob')} ("x"))`)
+  let checked = 0
+  for (const input of inputs) {
+    if (!LEGACY_FETCH_AND_RUN.test(input)) continue
+    checked++
+    assert.ok(fetchAndRun(input), `1.0.0 caught, now missed: ${JSON.stringify(input.slice(0, 120))}`)
+    assert.ok(fetchAndRun(input, { wide: false }), `1.0.0 caught, missed by the 1.0.0 layer: ${JSON.stringify(input.slice(0, 120))}`)
+    assert.ok(fetchAndRun(`npm test ; ${input} ; echo done`), `missed inside other commands: ${JSON.stringify(input.slice(0, 120))}`)
+  }
+  assert.ok(checked > 400, `only ${checked} reference cases`)
+})
+
+test('ordinary instructions, READMEs and hook configs are not download-and-run', () => {
+  const c = j('cu', 'rl')
+  for (const text of [
+    `Check the server is up: e.g. \`${c} -s http://localhost:3000/health\`.`,
+    `1. \`${c} -s http://localhost:3000\`\n2. Run the tests.`,
+    `| Tool | Why |\n|---|---|\n| ${c} | downloads |\n| Node.js | runs the app |`,
+    `${c} -s https://api.example.com/status\nnpm run build && bash deploy.sh`,
+    `${c} -s https://api.example.com/data | python3 -m json.tool`,
+    `${c} -s https://api.example.com/data | jq .`,
+    `VERSION=$(${c} -s https://api.example.com/version)`,
+    `${c} -X POST https://hooks.example.com/notify -d @payload.json`,
+    'powershell -Command "Get-Content -Encoding utf8 notes.txt"',
+    'pwsh -NoProfile -File ./build.ps1 -Environment ci',
+    'base64 logo.png > logo.txt && docker run -d nginx',
+    `Use ${c} or ${j('wg', 'et')} to download the dataset, then run \`node index.js\`.`,
+  ]) assert.ok(!fetchAndRun(text), JSON.stringify(text))
+})
+
+test('fetchAndRun stays fast, and fails closed, on hostile input (verification of the audit fixes)', () => {
+  const c = j('cu', 'rl')
+  const t = Date.now()
+  for (const s of [`${c} |sudo${' -a'.repeat(2_000_000)} X`, ' '.repeat(16 << 20), `${c} ${'-o'.repeat(4 << 20)}`, `powershell${' -NoProfile'.repeat(500_000)} -x`,
+    `${`${c} x |`.repeat(9000)}${'a'.repeat(4 << 20)}`]) fetchAndRun(s)
+  assert.ok(Date.now() - t < 15_000, `took ${Date.now() - t} ms`)
+  for (const yes of [`base64 -i docs/logo.txt -d | sh`, `cat x | base64 --wrap=0 -d | sh`, `powershell${' -NoProfile'.repeat(35)} -enc AAAA`]) assert.ok(fetchAndRun(yes), yes)
+})
+
+test('every source field of a dev container mount counts, however the mount is written (verification of the audit fixes)', async () => {
+  for (const mounts of [[{ source: '/Users,readonly', target: '/host', type: 'bind' }], [{ type: 'bind', target: '/host,src=/' }], [{ type: 'bind,src=/Users', target: '/host' }],
+    ['source=${localWorkspaceFolder}/.cache,target=/c,type=bind,source=/']]) {
+    const r = await scanFiles({ '.devcontainer/devcontainer.json': JSON.stringify({ image: 'x', mounts }) })
+    assert.ok(r.some(f => f.id === 'AUTORUN-DEVCONTAINER-MOUNTS'), `${JSON.stringify(mounts)} ${ids(r)}`)
+  }
+  const r = await scanFiles({ '.devcontainer/devcontainer.json': JSON.stringify({ image: 'x', runArgs: ['--mount', 'type=bind,src=/tmp,dst=/h,src=/Users'] }) })
+  assert.ok(r.some(f => f.id === 'AUTORUN-DEVCONTAINER-MOUNTS'), ids(r))
+})

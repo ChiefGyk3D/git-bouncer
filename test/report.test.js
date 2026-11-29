@@ -222,3 +222,8 @@ test('host gate: a nested bundled entry whose "version" is a URL is refused (aud
   const text = JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, 'node_modules/a': r('a'), 'node_modules/a/node_modules/b': { inBundle: true, version: 'https://tarballs.example.invalid/b.tgz' } } })
   assert.ok(typeof lockfileNotRegistryOnly(text) === 'string')
 })
+
+test('a lockfile generated in the sandbox must use plain registry URLs too (no dot segments or %2e)', () => {
+  const entry = { version: '1.0.0', resolved: 'https://registry.npmjs.org/esbuild/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz', integrity: 'sha512-AAAA' }
+  assert.throws(() => validateGeneratedLockfile(JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/esbuild': entry } })), HandoffError)
+})

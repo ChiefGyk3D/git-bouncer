@@ -54,6 +54,8 @@ const MAGIC = {
   wasm: [[0x00, 0x61, 0x73, 0x6d]],
   zip: [[0x50, 0x4b, 0x03, 0x04], [0x50, 0x4b, 0x05, 0x06]],
 }
+// Looked up with hasOwn: a file named x.constructor or x.__proto__ must not find Object's own properties.
+const magicOf = ext => (Object.hasOwn(MAGIC, ext) ? MAGIC[ext] : undefined)
 const FONT_EXT = new Set(['woff', 'woff2', 'ttf', 'otf', 'eot', 'llf'])
 
 const startsWith = (buf, sig, at = 0) => sig.every((b, i) => buf[at + i] === b)
@@ -62,7 +64,7 @@ const startsWith = (buf, sig, at = 0) => sig.every((b, i) => buf[at + i] === b)
 function isRealFont(buf, ext, size) {
   if (ext === 'llf') return false // not a real font format; PolinRider used it as a disguise
   if (ext === 'eot') return buf.length > 36 && buf[34] === 0x4c && buf[35] === 0x50 && buf.readUInt32LE(0) === size // "LP" magic + EOTSize
-  if (!(MAGIC[ext] || []).some(sig => startsWith(buf, sig))) return false
+  if (!(magicOf(ext) || []).some(sig => startsWith(buf, sig))) return false
   if (ext === 'woff' || ext === 'woff2') return buf.length >= 12 && buf.readUInt32BE(8) === size // header's total-length field
   // TrueType/OpenType: a sane table count, and room for the table directory.
   if (buf.length < 12) return false
@@ -441,7 +443,7 @@ const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules
 const actsOn = rel => {
   const folded = foldPath(rel)
   const ext = path.posix.extname(folded).slice(1)
-  return ACTS_ON.test(folded) && !MAGIC[ext] && !FONT_EXT.has(ext)
+  return ACTS_ON.test(folded) && !magicOf(ext) && !FONT_EXT.has(ext)
 }
 
 /**
@@ -549,7 +551,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // SHA-256, not SHA-1: with a SHA-1 collision an attacker could make a malicious file look like a
     // duplicate of a harmless one and skip its checks. (Flagged by Snyk Code at the release gate.)
     const digest = createHash('sha256').update(buf).digest('hex')
-    if (seen.has(digest) && kind === 'other' && !FONT_EXT.has(ext) && !MAGIC[ext]) { stats.duplicates++; continue }
+    if (seen.has(digest) && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) { stats.duplicates++; continue }
     seen.add(digest)
     stats.bytes += buf.length
     stats.scanned++
@@ -566,8 +568,8 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
           title: ext === 'llf' ? 'File with the fake font extension .llf' : `.${ext} file that isn't a real font`,
           detail: 'Its first bytes don\'t match any font format. PolinRider hid JavaScript in fake font files named like fa-solid-400.woff2 and fa-solid-300.llf.' })
       }
-    } else if (MAGIC[ext]) {
-      if (MAGIC[ext].some(sig => startsWith(buf, sig))) continue // a real image/archive: nothing else to check
+    } else if (magicOf(ext)) {
+      if (magicOf(ext).some(sig => startsWith(buf, sig))) continue // a real image/archive: nothing else to check
       if (!isLfsPointer(head)) {
         findings.add({ id: 'FILETYPE-MISMATCH', severity: binary ? 'medium' : 'high', file: rel, evidence: binary ? null : excerpt(head, 0, 60),
           title: binary ? `File named .${ext} doesn't look like a .${ext} file` : `File named .${ext} contains text`,
@@ -577,7 +579,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
 
     // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
     // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
-    if (binary && kind === 'other' && !FONT_EXT.has(ext) && !MAGIC[ext]) continue
+    if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
     const text = decode(buf)
     if (isLfsPointer(text)) {
       lfs++

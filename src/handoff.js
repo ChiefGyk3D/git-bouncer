@@ -95,7 +95,8 @@ export function validateGeneratedLockfile(text) {
     if (key === '') continue
     if (!KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
     if (!p || typeof p !== 'object' || p.link || p.bundled || p.inBundle) throw new HandoffError(`the generated lockfile has a linked or bundled entry (${key.slice(0, 80)})`)
-    if (typeof p.resolved !== 'string' || !/^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) ||
+    const plain = typeof p.resolved === 'string' && (() => { try { return new URL(p.resolved).href === p.resolved && !/%2e/i.test(p.resolved) } catch { return false } })()
+    if (typeof p.resolved !== 'string' || !plain || !/^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) ||
         typeof p.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)) {
       throw new HandoffError(`the generated lockfile has an entry outside the npm registry or without a sha512 hash (${key.slice(0, 80)})`)
     }
