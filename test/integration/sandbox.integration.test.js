@@ -146,8 +146,10 @@ test('.NET: real NuGet packages are downloaded and inspected in the sandbox; ver
   assert.equal(report.packageManager.kind, 'dotnet')
   const known = report.findings.find(f => f.id === 'DEP-NUGET-KNOWN-HOOKS')
   assert.ok(known && /Microsoft\.SourceLink\.GitHub/.test(known.evidence), JSON.stringify(report.findings.map(f => [f.id, f.evidence])))
-  const serious = report.findings.filter(f => ['critical', 'high', 'medium'].includes(f.severity))
+  // Nothing serious apart from the floor every .NET repo gets: git-bouncer never calls a .NET build safe.
+  const serious = report.findings.filter(f => ['critical', 'high', 'medium'].includes(f.severity) && f.id !== 'DOTNET-BUILD-UNVERIFIED')
   assert.deepEqual(serious.map(f => `${f.id} ${f.evidence}`), [])
+  assert.equal(report.findings.filter(f => f.id === 'DOTNET-BUILD-UNVERIFIED').length, 1, 'the .NET floor is reported once')
 })
 
 test('.NET: a reference to a deleted, known-malicious NuGet package is turned away through OSV', { skip }, async () => {
