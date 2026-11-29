@@ -5,9 +5,9 @@ import { readFile, stat } from 'node:fs/promises'
 import { createHash, randomBytes } from 'node:crypto'
 import { Findings } from '../sandbox/scanner/findings.js'
 import {
-  dotnetChecks, parseVersion, compareVersions, parseRange, pickVersion, expandProperties, isNugetOrgUrl, stripXmlComments, analyzeMsbuild,
+  dotnetChecks, parseVersion, compareVersions, parseRange, pickVersion, expandProperties, isNugetOrgUrl, analyzeMsbuild,
 } from '../sandbox/scanner/checks/dotnet.js'
-import { contentChecks } from '../sandbox/scanner/checks/content.js'
+import { parseXml } from '../sandbox/scanner/xml.js'
 import { nugetContentHash } from '../sandbox/scanner/zip.js'
 import { fixture, j } from './helpers/fixture.js'
 import { makeNupkg, makeZip } from './helpers/zip.js'
@@ -61,19 +61,25 @@ test('version ranges pick the lowest applicable version, and floats the highest 
   assert.equal(parseRange('$(Nope)'), null)
 })
 
-test('properties expand from PropertyGroups; property functions and unknown names do not', () => {
-  const props = new Map([['ver', new Set(['1.2.3'])], ['nested', new Set(['$(Ver)'])]])
-  assert.deepEqual(expandProperties('$(Ver)', props), ['1.2.3'])
-  assert.deepEqual(expandProperties('[$(NESTED)]', props), ['[1.2.3]'])
-  assert.equal(expandProperties('$(Missing)', props), null)
-  assert.equal(expandProperties('$([System.DateTime]::Now)', props), null)
-  assert.equal(expandProperties('@(Items)', props), null)
+test('properties expand from every definition; property functions and unknown names are incomplete, never dropped', () => {
+  const props = { Ver: ['1.2.3'], Nested: ['$(Ver)'] }
+  assert.deepEqual(expandProperties('$(Ver)', props), { values: ['1.2.3'], incomplete: false })
+  assert.deepEqual(expandProperties('[$(NESTED)]', props), { values: ['[1.2.3]'], incomplete: false })
+  assert.deepEqual(expandProperties('$(Missing)', props), { values: [''], incomplete: true })
+  assert.equal(expandProperties('$([System.DateTime]::Now)', props).incomplete, true)
+  assert.equal(expandProperties('@(Items)', props).incomplete, true)
+  // An undefined property is empty in MSBuild: the rest is still checked (review finding H1).
+  assert.deepEqual(expandProperties('$(V)', { V: ['1.0.0', '1.0.1$(Suffix)'] }), { values: ['1.0.0', '1.0.1'], incomplete: true })
+  // "$(P);x" in a later definition builds on the earlier values.
+  assert.deepEqual(expandProperties('$(P)', { P: ['a', '$(P);b'] }).values, ['a', 'a;b'])
+  // MSBuild's %XX escapes are left for the caller (unescapeMsbuild), as MSBuild unescapes where values are used.
+  assert.deepEqual(expandProperties('%31.0', {}).values, ['%31.0'])
 })
 
 test('only https nuget.org URLs are ever requested', () => {
   assert.ok(isNugetOrgUrl('https://api.nuget.org/v3/index.json'))
   assert.ok(isNugetOrgUrl('https://azuresearch-usnc.nuget.org/query'))
-  for (const u of ['http://api.nuget.org/v3/index.json', 'https://api.nuget.org.evil.example/', 'https://evilnuget.org/', 'https://x@api.nuget.org/', 'https://api.nuget.org:8443/', 'https://127.0.0.1/', 'not a url']) {
+  for (const u of ['http://api.nuget.org/v3/index.json', 'https://api.nuget.org.evil.example/', 'https://evilnuget.org/', j('https://x', '@', 'api.nuget.org/'), 'https://api.nuget.org:8443/', 'https://127.0.0.1/', 'not a url']) {
     assert.ok(!isNugetOrgUrl(u), u)
   }
 })
@@ -278,13 +284,9 @@ test('local tools are listed and go to OSV; IOC names in SDKs and lockfiles are 
   assert.ok(r.findings.some(f => f.id === 'IOC-MATCH' && f.severity === 'critical'), ids(r.findings))
 })
 
-test('content.js matches IOC package names in every kind of NuGet reference', async () => {
-  const fx = await fixture({ 'Directory.Packages.props': `<Project><ItemGroup><PackageVersion Include="${j('HappyOne.MSBuild', 'Analyzer')}" Version="1.0.0" /></ItemGroup></Project>` })
-  try {
-    const f = new Findings()
-    await contentChecks(fx.dir, f)
-    assert.ok(f.toJSON().some(x => x.id === 'IOC-MATCH' && x.severity === 'critical'), ids(f.toJSON()))
-  } finally { await fx.cleanup() }
+test('IOC package names are matched in every kind of NuGet reference, even in a repo with only a .props file', async () => {
+  const r = await scan({ 'Directory.Packages.props': `<Project><ItemGroup><PackageVersion Include="${j('HappyOne.MSBuild', 'Analyzer')}" Version="1.0.0" /></ItemGroup></Project>` })
+  assert.ok(r.findings.some(x => x.id === 'IOC-MATCH' && x.severity === 'critical'), ids(r.findings))
 })
 
 // --- failing closed ---------------------------------------------------------------------------------
@@ -328,7 +330,7 @@ test('a package without a .nuspec, or a zip that lies, is a coverage gap rather 
 test('hostile project files stay fast: unclosed comments and endless tags are linear', async () => {
   const text = `${'<!--'.repeat(200000)}${'<PackageReference Include="x'.repeat(50000)}`
   const t = Date.now()
-  stripXmlComments(text)
+  parseXml(text)
   analyzeMsbuild(text)
   const r = await scan({ 'A.csproj': `<Project>${'<PackageReference Include="x'.repeat(50000)}</Project>`, 'B.props': `<Project><PropertyGroup>${'<A>1</A>'.repeat(50000)}` })
   assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`)
@@ -373,13 +375,16 @@ test('a repo whose only .NET file is nuget.config is checked but not labelled a 
 // Reputation (found by scanning real .NET repos: MinVer, Shouldly, StyleCop, PolySharp made Polly, AutoMapper
 // and MediatR FAIL). A verified prefix or a well-established download count makes a package's build steps a
 // note; the campaign's shape from a little-known package stays a FAIL, and dangerous shapes always do.
-test('a well-established package that runs its own DLL on build (MinVer) is only noted; the same from a little-known package is a FAIL', async () => {
+test('a well-established but unverified package that runs its own DLL on build (MinVer) is a warning; the same from a little-known package is a FAIL', async () => {
   const targets = '<Project><Target Name="MinVer" BeforeTargets="CoreCompile"><Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)../minver/MinVer.dll&quot;" /></Target></Project>'
   const pkg = makeNupkg({ id: 'MinVer', version: '6.0.0', files: { 'build/MinVer.targets': targets, 'minver/MinVer.dll': Buffer.from('MZ') } })
   const files = { 'A.csproj': proj('<PackageReference Include="MinVer" Version="6.0.0" />') }
   const popular = await scan(files, { packages: { 'MinVer@6.0.0': pkg }, downloads: { MinVer: 30_000_000 } })
-  assert.ok(!popular.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK'), ids(popular.findings))
-  assert.ok(popular.findings.some(f => f.id === 'DEP-NUGET-KNOWN-HOOKS' && f.severity === 'info'), ids(popular.findings))
+  // Review finding M6: a download count can be bought, so it softens FAIL to WARN, never to a note.
+  assert.ok(popular.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'medium' && /30,000,000 downloads/.test(f.detail)), ids(popular.findings))
+  const verified = await scan(files, { packages: { 'MinVer@6.0.0': pkg }, verified: ['MinVer'] })
+  assert.ok(!verified.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK'), ids(verified.findings))
+  assert.ok(verified.findings.some(f => f.id === 'DEP-NUGET-KNOWN-HOOKS' && f.severity === 'info'), ids(verified.findings))
   const fresh = await scan(files, { packages: { 'MinVer@6.0.0': pkg }, downloads: { MinVer: 300 } })
   assert.ok(fresh.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'high' && /300 downloads/.test(f.detail)), ids(fresh.findings))
 })

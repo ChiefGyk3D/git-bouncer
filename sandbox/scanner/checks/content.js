@@ -19,6 +19,7 @@ import path from 'node:path'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
+import { decodeXml, sniffEncoding } from '../xml.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 // Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
@@ -37,7 +38,15 @@ const EXEC_NAMES = new Set(['makefile', 'gnumakefile', 'rakefile', 'gemfile', 'c
 // Data and markup: shown to people, parsed by programs, but not executed by themselves.
 const DATA_EXT = new Set(['json', 'jsonc', 'json5', 'toml', 'yml', 'yaml', 'html', 'htm', 'xml', 'md', 'mdx', 'txt', 'po', 'properties', 'csv', 'svg', 'ini', 'cfg', 'conf'])
 const SCRIPT_EXT = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'vue', 'svelte', 'py', 'pyw', 'rb', 'php', 'pl', 'sh', 'bash', 'zsh', 'fish', 'ps1', 'psm1', 'bat', 'cmd'])
-const MSBUILD_EXT = new Set(['csproj', 'vbproj', 'fsproj', 'props', 'targets', 'proj'])
+// MSBuild files by name: every *.*proj (.csproj, .sqlproj, .vcxproj, ...), .props/.targets/.projitems, and
+// the <project>.user file MSBuild imports after a project. (.NET review finding C5, 1.1.0.)
+const isMsbuildName = base => /\.[^./]*proj$|\.(props|targets|projitems)$|\.[^./]*proj\.user$/.test(base)
+
+/** Does contentChecks read this file as MSBuild (for MSBUILD-EXEC)? dotnet.js covers the files it doesn't. */
+export function coversMsbuild(base, text) {
+  const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : ''
+  return isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(text))
+}
 
 // Magic bytes for formats that malware has impersonated.
 const MAGIC = {
@@ -93,12 +102,12 @@ function executableKind(buf, ext) {
 
 const isLfsPointer = text => text.startsWith('version https://git-lfs.github.com/spec/v1')
 
-/** Decode bytes as text: UTF-16 when there's a BOM (MSBuild and PowerShell files often are), else UTF-8. */
-export function decode(buf) {
-  if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf.subarray(2))
-  if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf.subarray(2))
-  return buf.toString('utf8')
-}
+/**
+ * Decode bytes as text the way .NET's XmlReader (and so MSBuild and NuGet) would: UTF-8/16/32 byte-order
+ * marks, BOM-less UTF-16/32 recognized by a leading "<", an XML encoding declaration, else UTF-8.
+ * (A UTF-32 file used to be read as UTF-16 and hid everything in it: .NET review finding C6.)
+ */
+export const decode = buf => decodeXml(buf).text
 
 // --- text patterns -----------------------------------------------------------------------
 
@@ -166,6 +175,29 @@ const DETACHED_NODE_REPL = /spawn\s*\(\s*['"`](process\.execPath|node)['"`]?\s*,
 // Plain "node -e" or "bash -c" isn't enough: lots of legitimate install scripts use them locally.
 export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iex|certutil|bitsadmin|mshta|nc|ncat)\b|https?:\/\/|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b|base64\s+(-d|--decode)|\batob\s*\(|\|\s*(ba|z|da)?sh\b)/i
 
+/**
+ * A URL to a program or archive: http(s)://...something.exe (or .dll .ps1 .zip .msi .bat .cmd). Token by
+ * token rather than one regex over the file: "[^\s]+\.exe" after every "http://" re-reads the rest of the
+ * token each time, which is quadratic on a file of "http://http://http://...".
+ */
+// Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
+export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
+
+export function urlToProgram(text) {
+  for (const tok of String(text).split(/["'<\s]+/)) {
+    const m = /https?:\/\//i.exec(tok)
+    if (m && /.\.(exe|dll|ps1|zip|msi|bat|cmd)/i.test(tok.slice(m.index + m[0].length))) return true
+  }
+  return false
+}
+
+/** Package names in NuGet reference elements, read from raw text (dotnet.js uses it for files that aren't valid XML). */
+export function nugetRefNames(text) {
+  const out = []
+  for (const m of String(text).matchAll(/<\s*(?:PackageReference|PackageVersion|GlobalPackageReference|PackageDownload|package)\b[^>]{0,4000}?\b(?:Include|Update|id)\s*=\s*(?:"([^"]{1,200})"|'([^']{1,200})')/gi)) out.push(m[1] ?? m[2])
+  return out
+}
+
 const BIDI = /[\u202A-\u202E\u2066-\u2069]/g
 // Invisible characters by Unicode property, not a hand-made list (which always misses some).
 const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu
@@ -214,7 +246,7 @@ function lineOf(text, index) {
 }
 
 function kindOf(ext, base) {
-  if (EXEC_EXT.has(ext) || EXEC_NAMES.has(base) || base.endsWith('.csproj.user') || base.endsWith('.vbproj.user')) return 'exec'
+  if (EXEC_EXT.has(ext) || EXEC_NAMES.has(base) || isMsbuildName(base)) return 'exec'
   if (DATA_EXT.has(ext)) return 'data'
   return 'other'
 }
@@ -387,9 +419,8 @@ function patternChecks(rel, text, ext, base, kind, findings) {
   }
 
   // MSBuild runs targets on every build (the fake .NET take-home tests).
-  const isMsbuild = MSBUILD_EXT.has(ext) || base.endsWith('.csproj.user') || base.endsWith('.vbproj.user') || (ext === 'xml' && /<Project[\s>]/.test(text))
-  if (isMsbuild && /<\s*(Exec|UsingTask)\b/i.test(text)) {
-    const dl = /(DownloadFile|Invoke-WebRequest|curl|wget|https?:\/\/[^"<\s]+\.(exe|dll|ps1|zip))/i.test(text)
+  if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask)\b/i.test(text)) {
+    const dl = /(DownloadFile|Invoke-WebRequest|curl|wget)/i.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
     const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
     findings.add({
       id: 'MSBUILD-EXEC', severity: dl || localBinary ? 'high' : 'medium', file: rel,
@@ -556,8 +587,8 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     stats.bytes += buf.length
     stats.scanned++
 
-    const utf16 = (buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)
-    const binary = !utf16 && buf.subarray(0, 8000).includes(0)
+    const wide = /^utf-(16|32)/.test(sniffEncoding(buf) ?? '') // UTF-16/32 text is full of NUL bytes
+    const binary = !wide && buf.subarray(0, 8000).includes(0)
     if (binary && binaryChecks(rel, buf, ext, findings)) continue
     const head = buf.toString('latin1', 0, 80)
 
@@ -594,15 +625,8 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
         title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
         detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
     }
-    if (MSBUILD_EXT.has(ext) || base === 'packages.config' || base.endsWith('.csproj.user')) {
-      // Every kind of NuGet reference: PackageVersion (central package management), GlobalPackageReference,
-      // PackageDownload, Update= as well as Include=. (.NET support, 1.1.0.)
-      for (const m of text.matchAll(/<\s*(?:PackageReference|PackageVersion|GlobalPackageReference|PackageDownload|package)\b[^>]{0,400}?(?:Include|Update|id)\s*=\s*"([^"]{1,200})"/gi)) {
-        const c = ioc.nuget.get(m[1].toLowerCase())
-        if (c) findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(text, m.index), evidence: `NuGet package: ${m[1]}`,
-          title: `References a known-malicious NuGet package (${c.campaign})`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
-      }
-    }
+    // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
+    // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
     unicodeChecks(rel, text, kind, findings)
     patternChecks(rel, text, ext, base, kind, findings)
   }
