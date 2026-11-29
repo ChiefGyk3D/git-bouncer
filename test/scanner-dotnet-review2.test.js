@@ -397,3 +397,17 @@ test('dotnet.js has no silent caps: every fixed-size loop or list cut is next to
   })
   assert.deepEqual(bad, [])
 })
+
+test('the new evaluation stays bounded: a property doubling itself 3,000 times and 100,000 nested functions', () => {
+  const props = Array.from({ length: 3000 }, (_, i) => (i === 0 ? '<P0>abcdefgh</P0>' : `<P${i}>$(P${i - 1})$(P${i - 1})</P${i}>`)).join('')
+  let t = Date.now()
+  const doubling = analyzeMsbuild(`<Project><PropertyGroup>${props}</PropertyGroup><Target Name="T"><Exec Command="$(P2999)" /></Target></Project>`)
+  assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`)
+  assert.ok(doubling.gaps.length > 0, 'the spent budget is a coverage gap')
+  let e = "'x'"
+  for (let i = 0; i < 100000; i++) e = `$([System.String]::Concat(${e}, 'y'))`
+  t = Date.now()
+  const nested = analyzeMsbuild(`<Project><Target Name="T"><Exec Command="${e}" /></Target></Project>`)
+  assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`)
+  assert.ok(nested.gaps.length > 0)
+})

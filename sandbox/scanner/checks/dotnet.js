@@ -62,6 +62,7 @@ const MAX_CANDIDATES = 32 // values kept per property, and per expanded string
 const MAX_EXPANDED = 1024 * 1024 // characters in one expanded value
 const MAX_REDIRECTS = 5
 const MAX_FUNCTION_DEPTH = 16 // property functions inside property functions
+const MAX_EXPANSION_CHARS = 64 * 1024 * 1024 // characters one world's expansions may produce in all (a property that doubles itself 3,000 times)
 const MAX_IMPORT_PASSES = 64 // re-reads of every file after its imports changed what a property means
 
 // Unverified packages whose analyzers and build files are well known and expected. Only trusted when
@@ -439,6 +440,8 @@ const WELL_KNOWN_METADATA = /^(fullpath|rootdir|filename|extension|relativedir|d
  *    check; a path or version that is approximate counts as unresolved.
  * `incomplete` is either. An undefined property is empty in MSBuild, so "1.0.1$(Suffix)" is checked as
  * 1.0.1, and a version or package name with anything incomplete is still reported (review finding H1).
+ * Everything one world expands together is capped at MAX_EXPANSION_CHARS; past that, every expansion is
+ * opaque (a coverage gap), so a property that doubles itself thousands of times can't exhaust memory.
  */
 const OPAQUE = () => ({ values: [''], incomplete: true, opaque: true, free: [] })
 const done = values => ({ values, incomplete: false, opaque: false, free: [] })
@@ -464,6 +467,7 @@ class Expander {
     this.memo = new Map()
     this.stack = new Set()
     this.depth = 0
+    this.spent = 0
   }
 
   ref(name, file, self) {
@@ -480,7 +484,7 @@ class Expander {
 
   property(name) {
     if (this.memo.has(name)) return this.memo.get(name)
-    if (this.stack.has(name)) return OPAQUE() // A refers to B refers to A
+    if (this.stack.has(name) || this.spent > MAX_EXPANSION_CHARS) return OPAQUE() // A refers to B refers to A, or the budget is spent
     const defs = this.defs.get(name) ?? []
     let base = WELL_KNOWN.get(name)
     if (base === undefined && this.kind === 'repo' && /^pkg[a-z0-9_]+$/.test(name)) base = `${PKGVAR}${name.slice(3)}`
@@ -701,6 +705,7 @@ class Expander {
 
   /** @returns {{values: string[], incomplete: boolean, opaque: boolean, free: string[]}} */
   expand(text, file, self = null) {
+    if (this.spent > MAX_EXPANSION_CHARS) return OPAQUE()
     const t = String(text ?? '')
     const segs = []
     const res = { values: [], incomplete: false, opaque: false, free: [] }
@@ -759,6 +764,7 @@ class Expander {
       merge(res, { approx: true })
       acc = acc.slice(0, MAX_CANDIDATES - 1).concat([segs.map(seg => unique(seg).join(' ')).join('').slice(0, MAX_EXPANDED)])
     }
+    for (const v of acc) this.spent += v.length
     res.values = acc
     return res
   }
