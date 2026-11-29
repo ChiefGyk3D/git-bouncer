@@ -114,6 +114,7 @@ export const decode = buf => decodeMsbuild(buf).text
 // Files read by an XML reader that honours the encoding declaration (and BOM-less UTF-16/32): NuGet's
 // .nuspec and config files, .NET's .config/.resx/.xaml, XML documents and stylesheets, WiX and VSIX
 // manifests, SVG. MSBuild files are not here: MSBuild ignores the declaration (isMsbuildName).
+const POWERSHELL_EXT = new Set(['ps1', 'psm1', 'psd1'])
 const XML_DECLARED_EXT = new Set(['nuspec', 'config', 'resx', 'resw', 'xaml', 'xml', 'xsl', 'xslt', 'xsd', 'svg', 'wxs', 'wxi', 'wxl', 'vsixmanifest', 'appxmanifest', 'manifest'])
 
 /**
@@ -126,7 +127,14 @@ export function textsOf(base, buf) {
   const plain = decodeMsbuild(buf)
   const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : ''
   const msbuild = isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(plain.text))
-  if (msbuild || !XML_DECLARED_EXT.has(ext)) return { text: plain.text, alt: null, wide: /^utf-(16|32)/.test(plain.encoding) }
+  const wideBom = /^utf-(16|32)/.test(plain.encoding)
+  if (msbuild || !XML_DECLARED_EXT.has(ext)) {
+    // A UTF-16/32 byte-order mark in front of a UTF-8 body: tools that read UTF-8 regardless (Node-based
+    // agents, sh, PHP) see the UTF-8 text. PowerShell and MSBuild honour the mark. (Release audit round 2, M3;
+    // since 1.0.0.)
+    const alt = wideBom && !msbuild && !POWERSHELL_EXT.has(ext) ? buf.toString('utf8') : null
+    return { text: plain.text, alt: alt === plain.text ? null : alt, wide: wideBom }
+  }
   const x = decodeXml(buf)
   return { text: x.text, alt: x.text === plain.text ? null : plain.text, wide: /^utf-(16|32)/.test(sniffEncoding(buf) ?? plain.encoding) }
 }
