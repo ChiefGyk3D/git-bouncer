@@ -1378,7 +1378,7 @@ function taskSteps(world, doc, el, ex, out) {
     else if (own !== null) out.steps.push(step('write', doc, el, `<${el.name} ${own.slice(0, 160)}`, { code: true, ownWrite: true, unresolved: unresolved !== null }))
     // Where it writes can't be worked out: it could be any of the places above (round 2, H8).
     else if (unresolved !== null) out.steps.push(step('write', doc, el, `<${el.name} ${unresolved.slice(0, 160)}`, { code: true, unresolved: true }))
-    else if (free.length) world.freeUses.push({ names: unique(free), where: `${doc.rel}: <${el.name}>` })
+    else if (free.length) world.freeUses.push({ names: unique(free), where: `${doc.rel}: <${el.name}>`, file: doc.rel })
   }
   if (t === 'xsltransformation' && /^\s*true\s*$/i.test(attr(el, 'usetrustedsettings') ?? '')) {
     out.steps.push(step('xsl', doc, el, `<${el.name} UseTrustedSettings="true"`, { code: true })) // trusted XSLT runs the stylesheet's scripts
@@ -1509,7 +1509,7 @@ function analyzeWorld(world, ex) {
       const r = t.res
       // Names nothing here defines: the SDK's, the IDE's or the environment's, unless another package sets
       // them (checked once every package is read).
-      if (t.free.length && !t.opaque) world.freeUses.push({ names: t.free, where: `${doc.rel}: <${t.el.name}>` })
+      if (t.free.length && !t.opaque) world.freeUses.push({ names: t.free, where: `${doc.rel}: <${t.el.name}>`, file: doc.rel })
       const shown = t.kind === 'property' ? `<${t.el.name}>${t.raw.trim().slice(0, 160)}` : `<${t.el.name} ${t.kind === 'msbuild' ? 'Projects' : t.kind === 'project' ? 'Include' : 'Project'}="${t.raw.slice(0, 160)}"`
       const where = `${doc.rel}: ${shown}`
       if (!r) {
@@ -1551,7 +1551,7 @@ function analyzeWorld(world, ex) {
     }
     for (const s of own) {
       if (s.unresolved && s.kind !== 'import' && s.kind !== 'msbuild') gap(`${doc.rel}: ${s.evidence.slice(0, 100)} uses a command, path or task git-bouncer could not work out`)
-      else if (s.free.length) world.freeUses.push({ names: s.free, where: `${doc.rel}: ${s.evidence.slice(0, 100)}` })
+      else if (s.free.length) world.freeUses.push({ names: s.free, where: `${doc.rel}: ${s.evidence.slice(0, 100)}`, file: doc.rel })
     }
     const names = []
     for (const t of ix.targets) {
@@ -2224,7 +2224,10 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
       else gaps.push(`a build file imports from another package that git-bouncer could not name (${imp.doc.rel})`)
     }
     const defines = [...world.defs.keys(), ...[...world.items.keys()].map(k => `@${k}`)]
-    return { steps: a.steps.map(({ doc, el, target, ...s }) => s), scripts: extrasOnly ? [] : scripts, analyzers: extrasOnly ? [] : analyzers, iocFindings, deps: extrasOnly ? [] : deps, gaps: unique(gaps), pkgImports, defines, freeUses: world.freeUses }
+    // What it sets the names every project has (AssemblyName, TargetFramework, ...) to: another package's
+    // build step using one of those is ordinary unless this value isn't (crossCheck).
+    const defValues = Object.fromEntries([...world.defs].filter(([k]) => EVERY_PROJECT_NAMES.has(k)).map(([k, ds]) => [k, ds.map(x => x.text)]))
+    return { steps: a.steps.map(({ doc, el, target, ...s }) => s), scripts: extrasOnly ? [] : scripts, analyzers: extrasOnly ? [] : analyzers, iocFindings, deps: extrasOnly ? [] : deps, gaps: unique(gaps), pkgImports, defines, defValues, freeUses: world.freeUses }
   } catch (e) {
     if (e instanceof ZipError) return { error: e.message }
     throw e
@@ -2335,6 +2338,20 @@ function reportGaps(findings, gaps) {
 }
 
 const HEADER_LINES_SHOWN = '2,000 lines or 64 KiB'
+
+// Properties MSBuild and the SDK give every project. Another package in the same build setting one is
+// ordinary (Cake.Sdk sets AssemblyName), unless the value it sets could change what a build step runs or
+// where it writes (crossCheck).
+const EVERY_PROJECT_NAMES = new Set(['assemblyname', 'rootnamespace', 'targetname', 'projectname', 'targetframework', 'targetframeworks',
+  'configuration', 'platform', 'platformtarget', 'outputtype', 'targetext', 'targetfilename', 'runtimeidentifier', 'runtimeidentifiers',
+  'version', 'versionprefix', 'versionsuffix', 'packageversion', 'assemblyversion', 'fileversion', 'informationalversion', 'packageid', 'langversion', 'nullable'])
+/** An ordinary value for one of those: letters, digits and . _ - + ; (and references to MSBuild's own names), no path or command. */
+const ordinaryValue = t => {
+  if (t === null || t === undefined || /\.\./.test(t)) return false
+  const refs = [...String(t).matchAll(/\$\(\s*([A-Za-z_][\w.-]*)\s*\)/g)].map(m => m[1].toLowerCase())
+  if (!refs.every(n => EVERY_PROJECT_NAMES.has(n) || n.startsWith('msbuild'))) return false
+  return /^[\w.;+\- ]*$/.test(String(t).replace(/\$\(\s*[A-Za-z_][\w.-]*\s*\)/g, '').trim())
+}
 
 // --- the phase -------------------------------------------------------------------------------------
 
@@ -2791,6 +2808,11 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const iocDeps = new Set()
   const budget = { left: limits.inspectBytes }
   let capped = false
+  // Which package each request resolved to, and which requests each package made: see crossCheck.
+  const askKey = q => `${q.id.toLowerCase()}|${q.spec}|${q.hash ?? ''}|${q.sdk}`
+  const resolvedKey = new Map()
+  const childAsks = new Map()
+  const edge = (key, child) => { if (!childAsks.has(key)) childAsks.set(key, new Set()); childAsks.get(key).add(askKey(child)) }
   if (flat) {
     const nupkgUrl = (idLower, v) => `${flat}${encodeURIComponent(idLower)}/${encodeURIComponent(v)}/${encodeURIComponent(idLower)}.${encodeURIComponent(v)}.nupkg`
     const lists = new Map()
@@ -2829,10 +2851,15 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     }
 
     /** What one package's inspection adds: the packages and files it imports from other packages. */
-    const followImports = (r, via, file, next) => {
+    // Which package each request resolved to, and which requests each package made (its dependencies and
+    // the packages it imports from): with the root references, that says which projects' restore each
+    // package is part of (crossCheck; real-repo rescan of 1.1.0: Polly's cake.cs and its test projects).
+    const followImports = (r, via, file, next, fromKey) => {
       for (const imp of r.pkgImports ?? []) {
         addExtra(imp.id, imp.version, imp.rest, via, file)
-        next.push({ id: imp.id, spec: `[${imp.version}]`, via, file, sdk: false })
+        const child = { id: imp.id, spec: `[${imp.version}]`, via, file, sdk: false }
+        next.push(child)
+        if (fromKey) edge(fromKey, child)
       }
     }
     let frontier = refs.map(r => ({ id: r.id, spec: r.spec, via: null, file: r.file, hash: r.hash, sdk: r.sdk === true }))
@@ -2841,7 +2868,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       while (frontier.length && !capped) {
         const next = []
         const wave = frontier.filter(q => {
-          const k = `${q.id.toLowerCase()}|${q.spec}|${q.hash ?? ''}|${q.sdk}`
+          const k = askKey(q)
           if (asked.has(k)) return false
           asked.add(k)
           return true
@@ -2871,6 +2898,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
                 detail: 'The lockfile records one content hash, and nuget.org serves a package with a different one. Either the lockfile was edited, or the package is not the one that was locked. Do not restore this.' })
             }
             if (q.sdk) sdkKeys.add(got.key)
+            resolvedKey.set(askKey(q), got.key)
             if (reported.has(got.key)) return
             reported.add(got.key)
             const r = got.result
@@ -2878,7 +2906,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
             for (const g of r.gaps) gaps.push(`${q.id} ${got.version}: ${g}`)
             for (const f of r.iocFindings) findings.add({ ...f, file: q.file })
             hookFindings.set(got.key, { ...r, id: q.id, version: got.version, via: q.via, file: q.file })
-            followImports(r, `${q.id} ${got.version}`, q.file, next)
+            followImports(r, `${q.id} ${got.version}`, q.file, next, got.key)
             for (const [depId, depSpec] of r.deps) {
               const c = ioc.nuget.get(depId.toLowerCase())
               if (c && !iocDeps.has(depId.toLowerCase())) {
@@ -2886,7 +2914,9 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
                 findings.add({ id: 'IOC-MATCH', severity: 'critical', file: q.file, evidence: `NuGet package: ${depId} (needed by ${q.id} ${got.version})`,
                   title: `Depends on a NuGet package named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
               }
-              next.push({ id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false })
+              const child = { id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false }
+              next.push(child)
+              edge(got.key, child)
             }
           } catch (e) {
             if (e instanceof FeedError) gaps.push(`${q.id}: ${e.message}`)
@@ -2922,8 +2952,8 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
           for (const g of r.gaps) gaps.push(`${done.id} ${done.version}: ${g}`)
           for (const f of r.iocFindings) findings.add({ ...f, file: xs[0].file ?? undefined })
           const h = hookFindings.get(key)
-          if (h) { h.steps = h.steps.concat(r.steps); h.defines = (h.defines ?? []).concat(r.defines); h.freeUses = (h.freeUses ?? []).concat(r.freeUses) } else hookFindings.set(key, { ...r, scripts: [], analyzers: [], id: done.id, version: done.version, via: xs[0].via, file: xs[0].file })
-          followImports(r, `${done.id} ${done.version}`, xs[0].file, next)
+          if (h) { h.steps = h.steps.concat(r.steps); h.defines = (h.defines ?? []).concat(r.defines); h.freeUses = (h.freeUses ?? []).concat(r.freeUses); h.defValues = { ...(h.defValues ?? {}), ...r.defValues } } else hookFindings.set(key, { ...r, scripts: [], analyzers: [], id: done.id, version: done.version, via: xs[0].via, file: xs[0].file })
+          followImports(r, `${done.id} ${done.version}`, xs[0].file, next, key)
         } catch (e) {
           if (e instanceof FeedError) gaps.push(`${done.id}: ${e.message}`)
           else throw e
@@ -2940,24 +2970,77 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   // another package's command or import path uses can change what that package runs (round 2, M1, C3).
   // The SDK's own item types (Compile, Content, None, ...) are added to by many packages as a matter of
   // course; only other names count (a residual risk, in THREAT_MODEL.md).
-  const definedBy = new Map() // name -> ['Id version', ...]
-  for (const h of hookFindings.values()) {
-    for (const n of h.defines ?? []) {
-      if (n.startsWith('@') && STANDARD_ITEMS.has(n.slice(1))) continue
-      if (!definedBy.has(n)) definedBy.set(n, [])
-      definedBy.get(n).push(`${h.id} ${h.version}`)
-    }
+  //
+  // Only packages in the same build count: a package another project restores can't set properties in this
+  // one (real-repo rescan of 1.1.0: Polly's file-based cake.cs uses Cake.Sdk, which sets AssemblyName; its
+  // test projects' Shouldly uses $(AssemblyName)). Each package's projects come from the references that
+  // pulled it in (a project's own, the projects at or below a Directory.Build.* or other shared file, the
+  // projects that use a central PackageVersion), through the packages that depend on or import from it.
+  const allProjects = [...projectSet]
+  const below = file => {
+    const dd = foldPath(dirOf(file))
+    return allProjects.filter(p => { const pd = foldPath(dirOf(p)); return dd === '' || pd === dd || pd.startsWith(`${dd}/`) })
   }
-  const crossCheck = (uses, self, label) => {
-    for (const u of uses ?? []) {
-      for (const n of u.names) {
-        const others = (definedBy.get(n.toLowerCase()) ?? []).filter(x => x !== self)
-        if (others.length) { gaps.push(`${label}${u.where} uses ${n.startsWith('@') || n.startsWith('%') ? n : `$(${n})`}, which NuGet package ${others[0]} sets`); break }
+  const usersOf = new Map() // lowercased package id -> files with a PackageReference or GlobalPackageReference to it
+  for (const type of ['packagereference', 'globalpackagereference']) {
+    for (const [rawId, file] of idsByType.get(type) ?? []) {
+      for (const v of ex.expand(rawId, file).values) {
+        const id = unescapeMsbuild(v).trim().toLowerCase()
+        if (!usersOf.has(id)) usersOf.set(id, new Set())
+        usersOf.get(id).add(file)
       }
     }
   }
-  for (const h of hookFindings.values()) crossCheck(h.freeUses, `${h.id} ${h.version}`, `${h.id} ${h.version}: `)
-  crossCheck(repo.freeUses, null, '')
+  /** The projects a reference in `file` (to `id`) is part of; every project when that can't be told. */
+  const projectsOf = (file, id) => {
+    if (projectSet.has(file)) return [file]
+    if (/(^|\/)directory\.packages\.props$/i.test(foldPath(file)) && id) {
+      const users = [...(usersOf.get(id.toLowerCase()) ?? [])].flatMap(f => (projectSet.has(f) ? [f] : below(f)))
+      return users.length ? unique(users) : allProjects
+    }
+    const b = below(file)
+    return b.length ? b : allProjects
+  }
+  const worldOf = new Map() // package key -> Set(project)
+  const queue = []
+  const grow = (key, projects) => {
+    if (!worldOf.has(key)) worldOf.set(key, new Set())
+    const w = worldOf.get(key)
+    const before = w.size
+    for (const p of projects) w.add(p)
+    if (w.size !== before) queue.push(key)
+  }
+  for (const r of refs) {
+    const key = resolvedKey.get(askKey({ id: r.id, spec: r.spec, hash: r.hash, sdk: r.sdk === true }))
+    if (key) grow(key, projectsOf(r.file, r.id))
+  }
+  while (queue.length) {
+    const key = queue.shift()
+    for (const ak of childAsks.get(key) ?? []) { const ck = resolvedKey.get(ak); if (ck) grow(ck, worldOf.get(key)) }
+  }
+  const projectsFor = key => worldOf.get(key) ?? new Set(allProjects) // not traced: every project (stricter)
+  const sameBuild = (a, b) => { for (const p of a) if (b.has(p)) return true; return false }
+  const definedBy = new Map() // name -> [{label, key}]
+  for (const [key, h] of hookFindings) {
+    for (const n of h.defines ?? []) {
+      if (n.startsWith('@') && STANDARD_ITEMS.has(n.slice(1))) continue
+      if (!definedBy.has(n)) definedBy.set(n, [])
+      definedBy.get(n).push({ label: `${h.id} ${h.version}`, key, values: h.defValues?.[n] })
+    }
+  }
+  const crossCheck = (uses, selfKey, label, projectsOfUse) => {
+    for (const u of uses ?? []) {
+      const mine = projectsOfUse(u)
+      for (const n of u.names) {
+        const lower = n.toLowerCase()
+        const others = (definedBy.get(lower) ?? []).filter(x => x.key !== selfKey && sameBuild(projectsFor(x.key), mine) &&
+          !(EVERY_PROJECT_NAMES.has(lower) && (x.values ?? [null]).every(ordinaryValue)))
+        if (others.length) { gaps.push(`${label}${u.where} uses ${n.startsWith('@') || n.startsWith('%') ? n : `$(${n})`}, which NuGet package ${others[0].label} sets`); break }
+      }
+    }
+  }
+  for (const [key, h] of hookFindings) crossCheck(h.freeUses, key, `${h.id} ${h.version}: `, () => projectsFor(key))
+  crossCheck(repo.freeUses, null, '', u => new Set(u.file ? projectsOf(u.file) : allProjects))
 
   // 5. What the packages do, once their reputation is known.
   // Reputation from nuget.org's search service: a verified ID prefix, and the total download count.

@@ -139,6 +139,127 @@ test('leadingDirectives: only the header counts; comments, blank lines and other
   assert.deepEqual(propertyOf('A=b=c'), { name: 'A', value: 'b=c' })
 })
 
+// --- A free name another package sets: only in the same build (real-repo rescan: App-vNext/Polly) ------
+
+// Shouldly 4.3.0's buildTransitive/Shouldly.targets and Cake.Sdk 7.0.0's build/Cake.Sdk.props, as they are.
+const SHOULDLY_TARGETS = `<Project>
+    <UsingTask TaskName="SetEnvVar" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll" >
+        <ParameterGroup>
+            <EnvName ParameterType="System.String" Required="true" />
+            <EnvValue ParameterType="System.String" Required="true" />
+        </ParameterGroup>
+        <Task>
+            <Using Namespace="System" />
+            <Code Type="Fragment" Language="cs"><![CDATA[
+                System.Environment.SetEnvironmentVariable(EnvName, EnvValue);
+            ]]></Code>
+        </Task>
+    </UsingTask>
+    
+    <!--
+        This target is used to capture the PathMap value when building the project. The PathMap is used by Shouldly to map paths
+        in stack traces to the source files. The PathMap is written to a file and read by the SetShouldlyPathMaps target.
+        When VSTestNoBuild is not true, then VSTest has inititiated the build so the SetShouldlyPathMaps target has already started,
+        so we need to set the SHOULDLY_SOURCE_PATH_MAP environment variable here.
+    -->
+    <Target Name="CapturePathMapsForShouldly" BeforeTargets="CoreCompile" DependsOnTargets="_SetPathMapFromSourceRoots" Condition=" '$(DisableShouldlyPathMaps)' != 'true' AND '$(DeterministicSourcePaths)' == 'true' " >
+        <PropertyGroup>
+            <_ShouldlyPathMapsFilePath>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))ShouldlyPathMaps_$(AssemblyName)</_ShouldlyPathMapsFilePath>
+        </PropertyGroup>
+        <WriteLinesToFile File="$(_ShouldlyPathMapsFilePath)" Lines="$(PathMap)" Overwrite="true" Encoding="Unicode" Condition=" '$(PathMap)' != '' " WriteOnlyWhenDifferent="true" />
+        <ItemGroup>
+            <FileWrites Include="$(_ShouldlyPathMapsFilePath)" Condition=" '$(PathMap)' != '' " />
+        </ItemGroup>
+        <SetEnvVar EnvName="SHOULDLY_SOURCE_PATH_MAP" EnvValue="$(PathMap)" Condition=" '$(VSTestNoBuild)' != 'true' " />
+    </Target>
+    
+    <!--
+        This target is used to set the SHOULDLY_SOURCE_PATH_MAP environment variable when running tests with VSTestNoBuild=true.
+        This is necessary because the VSTest task does not run the CoreCompile target, so the PathMap is not set.    
+    -->
+    <Target Name="SetShouldlyPathMaps" BeforeTargets="VSTest" Condition=" '$(DisableShouldlyPathMaps)' != 'true' AND '$(VSTestNoBuild)' == 'true' ">
+        <PropertyGroup>
+            <_ShouldlyPathMapsFilePath>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))ShouldlyPathMaps_$(AssemblyName)</_ShouldlyPathMapsFilePath>
+        </PropertyGroup>
+        <ReadLinesFromFile File="$(_ShouldlyPathMapsFilePath)">
+            <Output TaskParameter="Lines" ItemName="_ShouldlyPathMaps" />
+        </ReadLinesFromFile>
+        <PropertyGroup>
+            <ShouldlyPathMaps>%(_ShouldlyPathMaps.Identity)</ShouldlyPathMaps>
+        </PropertyGroup>
+        <SetEnvVar EnvName="SHOULDLY_SOURCE_PATH_MAP" EnvValue="$(ShouldlyPathMaps)" Condition=" '$(ShouldlyPathMaps)' != '' " />
+    </Target>
+</Project>
+`
+const CAKE_SDK_PROPS = `<Project>
+  <Import Sdk="Microsoft.NET.Sdk" Project="Sdk.props" />
+  
+  <PropertyGroup>
+    <AssemblyName>Cake.Sdk</AssemblyName>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Optimize>false</Optimize>
+    <DebugType>portable</DebugType>
+    <DebugSymbols>true</DebugSymbols>
+    <LangVersion>latest</LangVersion>
+    <PublishAot>false</PublishAot>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Cake.Generator" VersionOverride="7.0.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IncludeAdditionalFiles)' != ''">
+    <Compile Include="$(IncludeAdditionalFiles)" Exclude="$(ExcludeAdditionalFiles)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <TrimmerRootDescriptor Include="$(MSBuildThisFileDirectory)/../Cake.SDK.TrimmerRootDescriptor.xml" />
+  </ItemGroup>
+</Project>
+`
+const POLLY_FEED = { packages: {
+  'Shouldly@4.3.0': makeNupkg({ id: 'Shouldly', version: '4.3.0', files: { 'buildTransitive/Shouldly.targets': SHOULDLY_TARGETS, 'lib/net8.0/Shouldly.dll': 'MZ' } }),
+  'Cake.Sdk@7.0.0': makeNupkg({ id: 'Cake.Sdk', version: '7.0.0', files: { 'build/Cake.Sdk.props': CAKE_SDK_PROPS, 'Sdk/Sdk.props': CAKE_SDK_PROPS, 'Sdk/Sdk.targets': '<Project />' } }),
+}, verified: ['Shouldly', 'Cake.Sdk'] }
+const POLLY = {
+  'cake.cs': '#:sdk Cake.Sdk@7.0.0\nawait Task.CompletedTask;\n',
+  'Directory.Packages.props': '<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup><ItemGroup><PackageVersion Include="Shouldly" Version="4.3.0" /></ItemGroup></Project>',
+  'test/Polly.Core.Tests/Polly.Core.Tests.csproj': '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="Shouldly" /></ItemGroup></Project>',
+}
+
+test('a package in one project using $(AssemblyName), and an SDK in another project setting it, is not a gap (Polly\'s cake.cs)', async () => {
+  const r = await scan(POLLY, POLLY_FEED)
+  assert.ok(!r.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE'), r.findings.map(f => `${f.id}: ${f.detail ?? ''}`).join('\n'))
+  assert.equal(r.verdict, 'incomplete') // only the floor
+  // In the same project, an ordinary AssemblyName from another package is ordinary too.
+  const same = await scan({ ...POLLY, 'test/Polly.Core.Tests/Polly.Core.Tests.csproj': '<Project Sdk="Cake.Sdk/7.0.0"><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="Shouldly" /></ItemGroup></Project>' }, POLLY_FEED)
+  assert.ok(!same.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE'), same.findings.map(f => `${f.id}: ${f.detail ?? ''}`).join('\n'))
+})
+
+test('hostile: in the same project, package A runs $(X) and package B sets X: a gap; an AssemblyName that is a path: a gap', async () => {
+  const a = makeNupkg({ id: 'Acme.Runner', version: '1.0.0', files: { 'build/Acme.Runner.targets': '<Project><Target Name="R" BeforeTargets="Build"><Exec Command="$(AcmeTool) --version" /></Target></Project>' } })
+  const b = makeNupkg({ id: 'Acme.Config', version: '1.0.0', files: { 'build/Acme.Config.props': `<Project><PropertyGroup><AcmeTool>${PS}</AcmeTool></PropertyGroup></Project>` } })
+  const feedAB = { packages: { 'Acme.Runner@1.0.0': a, 'Acme.Config@1.0.0': b }, verified: ['Acme.Runner', 'Acme.Config'] }
+  const both = '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Acme.Runner" Version="1.0.0" /><PackageReference Include="Acme.Config" Version="1.0.0" /></ItemGroup></Project>'
+  const r = await scan({ 'App.csproj': both }, feedAB)
+  assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE' && /AcmeTool.*Acme\.Config/i.test(f.detail ?? '')), ids(r.findings))
+  // The same two packages in different projects: not each other's business.
+  const apart = await scan({ 'src/A/A.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Acme.Runner" Version="1.0.0" /></ItemGroup></Project>',
+    'src/B/B.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Acme.Config" Version="1.0.0" /></ItemGroup></Project>' }, feedAB)
+  assert.ok(!apart.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE' && /AcmeTool/.test(f.detail ?? '')), ids(apart.findings))
+  // Shared through Directory.Build.props: every project below gets both, so it's the same build again.
+  const shared = await scan({ 'Directory.Build.props': '<Project><ItemGroup><PackageReference Include="Acme.Config" Version="1.0.0" /></ItemGroup></Project>',
+    'src/A/A.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Acme.Runner" Version="1.0.0" /></ItemGroup></Project>' }, feedAB)
+  assert.ok(shared.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE' && /AcmeTool/.test(f.detail ?? '')), ids(shared.findings))
+  // An everyday name set to something that isn't an everyday value stays a gap.
+  const pathy = makeNupkg({ id: 'Cake.Sdk', version: '7.0.0', files: { 'build/Cake.Sdk.props': '<Project><PropertyGroup><AssemblyName>../../../.ssh/authorized_keys</AssemblyName></PropertyGroup></Project>' } })
+  const p = await scan({ ...POLLY, 'test/Polly.Core.Tests/Polly.Core.Tests.csproj': '<Project Sdk="Cake.Sdk/7.0.0"><ItemGroup><PackageReference Include="Shouldly" /></ItemGroup></Project>' }, { ...POLLY_FEED, packages: { ...POLLY_FEED.packages, 'Cake.Sdk@7.0.0': pathy } })
+  assert.ok(p.findings.some(f => f.id === 'DEP-NUGET-INCOMPLETE' && /AssemblyName.*Cake\.Sdk/i.test(f.detail ?? '')), ids(p.findings))
+})
+
 // --- Small items from the same audit ----------------------------------------------------------------------
 
 test('L4/L5: the .NET note shows whenever the floor fired; submodules get a note that they bring in unchecked code', () => {
