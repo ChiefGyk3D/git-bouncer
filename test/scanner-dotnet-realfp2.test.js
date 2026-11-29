@@ -169,6 +169,45 @@ test('Directory.Build.* copied into $(PublishDir) is in the build output, below 
   assert.ok(!rel.findings.some(f => f.id === 'MSBUILD-WRITE-PERSIST'), ids(rel.findings))
 })
 
+// aspnetcore's real layout (Arcade): OutputPath and PublishDir live under $(RepoRoot)artifacts/bin/<project>/,
+// inside the repo but not below the project folder. eng/CodeGen.proj and eng/helix/helix.proj as they are.
+const ARCADE = {
+  'eng/targets/Helix.targets': HELIX_COPY,
+  'Directory.Build.targets': '<Project><Import Project="eng/targets/Helix.targets" /></Project>',
+  'eng/CodeGen.proj': `<Project><PropertyGroup><RepoRoot Condition=" '$(RepoRoot)' == '' OR !HasTrailingSlash('$(RepoRoot)') ">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..'))</RepoRoot></PropertyGroup></Project>`,
+  'eng/helix/helix.proj': `<Project><PropertyGroup>
+    <ArtifactsBinDir Condition=" '$(ArtifactsBinDir)' == '' ">$([MSBuild]::NormalizeDirectory('$(RepoRoot)', 'artifacts', 'bin'))</ArtifactsBinDir>
+    <OutputPath Condition=" '$(OutputPath)' == '' ">$([MSBuild]::NormalizeDirectory('$(ArtifactsBinDir)', '$(MSBuildProjectName)'))</OutputPath></PropertyGroup></Project>`,
+  'src/SignalR/clients/java/signalr/core/signalr.client.java.core.javaproj': '<Project><PropertyGroup><PublishDir>$(OutputPath)publish\\</PublishDir></PropertyGroup></Project>',
+  'src/App/App.csproj': csproj(),
+}
+
+test('Directory.Build.* copied into artifacts/bin/<project>/publish/ (the Arcade layout) is not a finding: no project is at or below it', async () => {
+  const r = await scan(ARCADE)
+  assert.ok(!r.findings.some(f => f.id === 'MSBUILD-WRITE-PERSIST'), ids(r.findings))
+})
+
+test('hostile: Directory.Build.props written where a project or solution would pick it up, or outside the repo, is a FAIL', async () => {
+  const copy = dest => `<Target Name="W" AfterTargets="Build"><Copy SourceFiles="payload.props" DestinationFiles="${dest}" /></Target>`
+  const base = { 'payload.props': '<Project />', 'src/Lib/Lib.csproj': csproj(), 'App.sln': 'Microsoft Visual Studio Solution File' }
+  for (const [label, dest, extra] of [
+    ['the repo root', '$(MSBuildThisFileDirectory)Directory.Build.props'],
+    ['src/, which holds projects', '$(MSBuildThisFileDirectory)src/Directory.Build.props'],
+    ['the solution folder', '$(SolutionDir)Directory.Build.targets'],
+    ['a folder above the repo', '$(MSBuildThisFileDirectory)../Directory.Build.props'],
+    ['Directory.Packages.props at the root', '$(MSBuildThisFileDirectory)Directory.Packages.props'],
+    ['an "artifacts" folder that holds a project', '$(MSBuildThisFileDirectory)artifacts/Directory.Build.props', { 'artifacts/tools/Tool.csproj': csproj() }],
+    ['an Arcade-style output folder redefined to the repo root', '$(PublishDir)Directory.Build.props', { 'Directory.Build.props': '<Project><PropertyGroup><PublishDir>$(MSBuildThisFileDirectory)</PublishDir></PropertyGroup></Project>' }],
+  ]) {
+    const r = await scan({ ...base, ...(extra ?? {}), 'App.csproj': csproj(copy(dest)) })
+    assert.equal(r.verdict, 'fail', `${label}\n${ids(r.findings)}`)
+    assert.ok(r.findings.some(f => f.id === 'MSBUILD-WRITE-PERSIST'), label)
+  }
+  // Inside the repo, with no project or solution at or below the folder: ordinary.
+  const art = await scan({ ...base, 'App.csproj': csproj(copy('$(MSBuildThisFileDirectory)artifacts/bin/App/Directory.Build.props')) })
+  assert.ok(!art.findings.some(f => f.id === 'MSBUILD-WRITE-PERSIST'), ids(art.findings))
+})
+
 test('hostile: Directory.Build.props written into a source folder, the project folder, or a redefined PublishDir is a FAIL', async () => {
   const copy = dest => `<Target Name="W" AfterTargets="Build"><Copy SourceFiles="payload.props" DestinationFiles="${dest}" /></Target>`
   for (const [label, files] of [

@@ -138,7 +138,12 @@ const WRITE_DESTINATIONS = new Map([
 // file and the obj/<project>.*.props|targets files MSBuild imports, response files MSBuild reads by itself,
 // any NuGet.Config, git, editor and dev-container config, shell profiles and startup folders. Build files at
 // the repo root or next to a solution are checked in code (sensitiveWrite).
-const SENSITIVE_DEST = /\u0000(user|pkgroot|pkg:|sdk)|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|Directory\.(Build|Packages)\.|(^|[\\/])(MSBuild|Directory\.Build)\.rsp|nuget\.config|(^|[\\/])\.git([\\/]|$)|(^|[\\/])\.(vscode|devcontainer|idea)([\\/]|$)|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|(^|[\s"';])~[\\/]|\/etc\/|[\\/]Startup([\\/]|$)|\.[^.\\/]*proj\.user(["'\s;]|$)|\.[^.\\/]*proj\.[^\\/]*\.(props|targets)(["'\s;]|$)|(^|[\\/])\.(bashrc|zshrc|profile|bash_profile|zprofile|gitconfig)(["'\s;]|$)|(^|[\\/])\.(ssh|config)[\\/]|Library[\\/]LaunchAgents/i
+const SENSITIVE_DEST = /\u0000(user|pkgroot|pkg:|sdk)|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|(^|[\\/])\.git([\\/]|$)|(^|[\\/])\.(vscode|devcontainer|idea)([\\/]|$)|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|(^|[\s"';])~[\\/]|\/etc\/|[\\/]Startup([\\/]|$)|\.[^.\\/]*proj\.user(["'\s;]|$)|\.[^.\\/]*proj\.[^\\/]*\.(props|targets)(["'\s;]|$)|(^|[\\/])\.(bashrc|zshrc|profile|bash_profile|zprofile|gitconfig)(["'\s;]|$)|(^|[\\/])\.(ssh|config)[\\/]|Library[\\/]LaunchAgents/i
+// Names MSBuild, NuGet or the dotnet host find by walking up from a project's (or solution's, or the current)
+// folder. A file written under one of them is picked up only by projects at or below its folder, so it is
+// sensitive only there, outside the repo, or where git-bouncer can't tell (walkUpVerdict; real-repo rescan
+// of 1.1.0: aspnetcore copies Directory.Build.props into artifacts/bin/<project>/publish/).
+const WALK_UP_NAME = /^(directory\.build\.(props|targets|rsp)|directory\.packages\.props|directory\.solution\.(props|targets)|msbuild\.rsp|nuget\.config|global\.json|(before|after)\..+\.sln\.targets)$/
 const TARGET_CHILDREN = new Set(['propertygroup', 'itemgroup', 'onerror'])
 // Item types the SDK and MSBuild define, which packages add to as a matter of course.
 const STANDARD_ITEMS = new Set(['compile', 'content', 'none', 'embeddedresource', 'reference', 'packagereference', 'projectreference', 'analyzer',
@@ -1255,15 +1260,18 @@ function writeVerdict(world, raw, r, ex, fromRel) {
   for (const v of r.values.map(unescapeMsbuild).flatMap(x => x.split(';')).map(x => x.trim()).filter(Boolean)) {
     if (leadOut && !v.startsWith('\u0000') && belowHere(v)) continue // in a relative output folder below the project
     if (v.startsWith(OUTDIR) || v.startsWith(OBJDIR)) {
-      if (climbs(v)) { if (SENSITIVE_DEST.test(v) || OBJ_IMPORTED.test(v)) return 'sensitive'; unresolved = true; continue }
+      if (climbs(v)) { if (SENSITIVE_DEST.test(v) || OBJ_IMPORTED.test(v) || walkUpName(v)) return 'sensitive'; unresolved = true; continue }
       if (v.startsWith(OBJDIR) && OBJ_IMPORTED.test(v)) return 'sensitive'
       continue
     }
-    if (leadFree && !v.startsWith('\u0000')) { if (SENSITIVE_DEST.test(v)) return 'sensitive'; continue }
+    // In a folder the SDK or the environment chooses: only the name can tell, and for a name MSBuild finds by
+    // walking up, where that folder is can't be worked out (a coverage gap).
+    if (leadFree && !v.startsWith('\u0000')) { if (SENSITIVE_DEST.test(v)) return 'sensitive'; if (walkUpName(v)) unresolved = true; continue }
     const rooted = v.startsWith('\u0000') || /^([A-Za-z]:|[\\/]|~|[a-z][a-z0-9+.-]*:\/\/)/i.test(v)
     const w = sensitiveWrite(world, rooted ? v : `${world.kind === 'repo' ? PROJDIRS : PROJDIR}/${v}`, fromRel)
     if (w === true) return 'sensitive'
     if (w === 'own') own = true
+    if (w === 'unresolved') unresolved = true
   }
   return own ? 'own' : unresolved ? 'unresolved' : null
 }
@@ -1271,6 +1279,7 @@ function writeVerdict(world, raw, r, ex, fromRel) {
 /** Is a file written here run (or read as configuration) by a later build, an IDE or the shell? */
 function sensitiveWrite(world, value, fromRel) {
   if (SENSITIVE_DEST.test(value)) return true
+  if (walkUpName(value)) { const w = walkUpVerdict(world, value, fromRel); if (w === 'sensitive') return true; if (w === 'unresolved') return 'unresolved' }
   // Into a folder global.json's sdk.paths points the dotnet command at: SDK code every later command runs.
   const sdkPaths = world.sdkPaths ?? []
   if (sdkPaths.length) {
@@ -1300,12 +1309,35 @@ function sensitiveWrite(world, value, fromRel) {
     // ships anyway. Reported by reputation, like its other build steps (real-repo rescan of 1.1.0:
     // Microsoft.WindowsAppSDK XmlPokes its own build .props). Another package's folder is PKGROOT/PKGVAR above.
     if (world.kind === 'package') { if (BUILD_FOLDERS.has(foldPath(r.rel).split('/')[0])) own = true; continue }
-    const base = path.posix.basename(foldPath(r.rel))
-    if (!/^directory\.solution\.(props|targets)$|^(before|after)\..+\.sln\.targets$/.test(base)) continue
-    const d = dirOf(r.rel)
-    if (d === '' || world.solutionDirs.includes(d)) return true
   }
   return own ? 'own' : false
+}
+
+const walkUpName = v => WALK_UP_NAME.test(path.posix.basename(foldPath(String(v).replace(/\\/g, '/').replace(/["'\s;]+$/, ''))))
+
+/**
+ * A file named like Directory.Build.props written at `value`: 'sensitive' when its folder is the same as or
+ * above a project or solution folder in the repo (those projects pick it up), or outside the repo (anything
+ * may sit below it); null when it is inside the repo with no project or solution at or below it (artifacts/,
+ * bin/, obj/, publish/), or in the SDK's output folders; 'unresolved' when git-bouncer can't tell.
+ */
+function walkUpVerdict(world, value, fromRel) {
+  const rs = resolveAll(world, value, fromRel)
+  if (!rs.length) return 'unresolved'
+  const folders = world.kind === 'repo' ? unique([...world.projectDirs(), ...world.solutionDirs]).map(foldPath) : []
+  let unresolved = false
+  for (const r of rs) {
+    if (r.rel !== undefined) {
+      if (world.kind !== 'repo') continue // in a package's own folder (its build folders are judged on their own)
+      const dir = foldPath(dirOf(r.rel))
+      if (dir === '' || folders.some(p => p === dir || p.startsWith(`${dir}/`))) return 'sensitive'
+      continue
+    }
+    if (r.build) continue // the SDK's output folders, below the project
+    if (r.project || r.outside || r.user || r.sdk || r.remote || r.pkg || r.pkgVar) return 'sensitive' // the project a package is used by, or outside the repo
+    unresolved = true
+  }
+  return unresolved ? 'unresolved' : null
 }
 
 function taskSteps(world, doc, el, ex, out) {
