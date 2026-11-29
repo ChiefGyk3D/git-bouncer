@@ -161,7 +161,8 @@ const SDKDIR = '\u0000sdk/' // MSBuild's and the .NET SDK's own folders
 const USERDIR = '\u0000user/' // the user's home, %APPDATA%, the user-wide MSBuild folders
 const PROJDIR = '\u0000project' // the project a package is used by
 const PROJDIRS = '\u0000projdirs' // in the repo, from a file every project imports: each project's own folder
-const OUTDIR = '\u0000out/' // a build output folder ($(OutDir), $(TargetDir), obj/): made by the build
+const OUTDIR = '\u0000out/' // a build output folder ($(OutDir), $(TargetDir), $(IntermediateOutputPath) = obj/<config>/<tfm>/): made by the build
+const OBJDIR = '\u0000obj/' // obj/ itself ($(MSBuildProjectExtensionsPath)), where MSBuild imports <project>.*.props/.targets from
 const ENCODING = '\u0000enc:' // a System.Text.Encoding, as a property function value
 
 // Properties MSBuild or the environment define, which a repo may also set (the values are unioned).
@@ -172,10 +173,11 @@ const WELL_KNOWN = new Map([
     'msbuildtoolspath64', 'msbuildbinpath', 'msbuildsdkspath', 'msbuildtoolsroot', 'msbuildframeworktoolspath', 'netcoretargetingpackroot',
     'netcoreroot', 'dotnetroot', 'vctargetspath', 'vstoolspath', 'roslyntargetspath', 'msbuildfrombindirectory'].map(n => [n, SDKDIR]),
   ['dotnethostpath', `${SDKDIR}dotnet`], ['dotnet_host_path', `${SDKDIR}dotnet`],
-  ...['userprofile', 'home', 'appdata', 'localappdata'].map(n => [n, USERDIR]),
+  ...['userprofile', 'home', 'appdata', 'localappdata', 'xdg_config_home', 'xdg_data_home', 'xdg_cache_home'].map(n => [n, USERDIR]),
   // Folders the SDK sets for every project: where the build writes its output. Not in the repo.
-  ...['outdir', 'outputpath', 'targetdir', 'intermediateoutputpath', 'baseintermediateoutputpath', 'baseoutputpath', 'publishdir',
-    'packageoutputpath', 'msbuildprojectextensionspath', 'projectassetsfile'].map(n => [n, OUTDIR]),
+  ...['outdir', 'outputpath', 'targetdir', 'intermediateoutputpath', 'baseoutputpath', 'publishdir',
+    'packageoutputpath', 'projectassetsfile'].map(n => [n, OUTDIR]),
+  ...['baseintermediateoutputpath', 'msbuildprojectextensionspath'].map(n => [n, OBJDIR]),
   // Scalars the SDK sets that build steps use in paths and commands. (Versions are deliberately not here:
   // a version git-bouncer can't see stays unresolved, so the reference is reported, not skipped.)
   ['configuration', ['Debug', 'Release']], ['platform', 'AnyCPU'], ['platformname', 'AnyCPU'], ['os', 'Windows_NT'],
@@ -221,7 +223,7 @@ export function resolvePath(value, fromRel) {
   if (only(PROJDIRS)) return { projdirs: v.slice(PROJDIRS.length) }
   if (v.startsWith(USERDIR)) return { user: true }
   if (v.startsWith(SDKDIR)) return { sdk: true }
-  if (v.startsWith(OUTDIR)) return { build: true }
+  if (v.startsWith(OUTDIR) || v.startsWith(OBJDIR)) return { build: true }
   if (v.startsWith(PROJDIR)) return { project: true }
   if (v.includes('\u0000')) return { outside: true }
   if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(v) || v.startsWith('//')) return { remote: true }
@@ -1153,17 +1155,71 @@ function step(kind, doc, el, evidence, flags) {
     dangerous: false, binary: false, code: false, exe: false, unresolved: false, free: [], ...flags }
 }
 
+/**
+ * Does any of these commands run a DLL or EXE committed to the repo? A program from a NuGet package (which
+ * is inspected on its own), from the build output, or named by a property set outside the repo is not one
+ * (xunit runs ILRepack's DLL from its package; real-repo rescan of 1.1.0).
+ */
+function runsCommittedProgram(world, commands, fromRel) {
+  for (const c of commands) {
+    for (const m of c.matchAll(/[^\s"'<>|&;,()=]+\.(dll|exe)(?![\w.])/gi)) {
+      const tok = m[0].replace(/^[-/][A-Za-z]+:/, '') // -keyfile:x.dll, /out:x.exe
+      if (/[$@%]\(/.test(tok) || /[*?]/.test(tok)) continue
+      if (resolveAll(world, tok, fromRel).some(r => r.rel !== undefined && world.find(r.rel).length > 0)) return true
+    }
+  }
+  return false
+}
+
 /** An Exec command or a build event: expanded, then checked for downloads, LOLBins and the programs it runs. */
-function commandStep(kind, doc, el, raw, ex) {
+function commandStep(world, kind, doc, el, raw, ex) {
   const r = ex.expand(raw, doc.rel)
   const all = [raw, ...r.values.map(unescapeMsbuild)]
   return step(kind, doc, el, kind === 'event' ? `<${el.name}>${raw.trim().slice(0, 160)}` : `<${el.name} Command="${raw.slice(0, 160)}"`, {
     dangerous: all.some(c => downloads(c) || MSBUILD_LOLBIN.test(c)),
     // A program or script, a file next to the build file, or a command that can't be worked out.
     binary: r.incomplete || all.some(c => BINARY_REF.test(c) || c.includes(ROOT) || c.includes(PROJDIRS)),
-    exe: all.some(c => EXE_REF.test(c)),
+    // In the repo: only a DLL/EXE committed to it (anything else: medium, or a gap when it can't be
+    // worked out). In a package, `binary` is what counts.
+    exe: world.kind === 'repo' ? runsCommittedProgram(world, all, doc.rel) : all.some(c => EXE_REF.test(c)),
     unresolved: r.opaque, free: r.free,
   })
+}
+
+const climbs = v => /(^|[\\/])\.\.([\\/]|$)/.test(v)
+// The files MSBuild imports from obj/ itself (Microsoft.Common.props/.targets: $(MSBuildProjectExtensionsPath)$(MSBuildProjectFile).*.props).
+const OBJ_IMPORTED = /\.[^.\\/]*proj\.[^\\/]*\.(props|targets)$/i
+
+/**
+ * Where a write lands: 'sensitive' (something runs or reads it later), 'unresolved' (only MSBuild can tell),
+ * or null (ordinary). The expanded values decide; the raw text only when nothing could be worked out.
+ *  - The build output ($(OutDir), $(TargetDir), $(PublishDir), $(IntermediateOutputPath), or a property that
+ *    expands to one) is ordinary whatever the file is called, unless the path climbs out of it with "..".
+ *    A repo or package that redefines one of those is checked at the value it gives (the values are a union).
+ *  - obj/ itself is sensitive only for the <project>.*.props/.targets files MSBuild imports from it.
+ *  - A path that starts with a property nothing defines is in a folder the SDK or the environment chooses:
+ *    only its name can make it sensitive (ImportAfter, Directory.Build.*, ...).
+ *  - A relative path is relative to the project being built (MSBuild runs tasks in the project's folder;
+ *    only <Import> is relative to the file it's written in): for a package, the project that uses it.
+ * (Real-repo rescan of 1.1.0: Microsoft.Data.SqlClient.SNI and EmptyFiles copy into the output.)
+ */
+function writeVerdict(world, raw, r, ex, fromRel) {
+  if (r.opaque || r.approx) return SENSITIVE_DEST.test(raw) ? 'sensitive' : 'unresolved'
+  // The first thing the destination is built from: past a transform's @(Items->' and any quote.
+  const lead = /^\s*(?:@\(\s*[\w.-]+\s*->\s*)?['"]?\s*\$\(\s*([A-Za-z_][\w-]*)\s*\)/.exec(raw)
+  const leadFree = lead !== null && ex.undefinedNames(`$(${lead[1]})`, fromRel).length > 0
+  let unresolved = false
+  for (const v of r.values.map(unescapeMsbuild).flatMap(x => x.split(';')).map(x => x.trim()).filter(Boolean)) {
+    if (v.startsWith(OUTDIR) || v.startsWith(OBJDIR)) {
+      if (climbs(v)) { if (SENSITIVE_DEST.test(v) || OBJ_IMPORTED.test(v)) return 'sensitive'; unresolved = true; continue }
+      if (v.startsWith(OBJDIR) && OBJ_IMPORTED.test(v)) return 'sensitive'
+      continue
+    }
+    if (leadFree && !v.startsWith('\u0000')) { if (SENSITIVE_DEST.test(v)) return 'sensitive'; continue }
+    const rooted = v.startsWith('\u0000') || /^([A-Za-z]:|[\\/]|~|[a-z][a-z0-9+.-]*:\/\/)/i.test(v)
+    if (sensitiveWrite(world, rooted ? v : `${world.kind === 'repo' ? PROJDIRS : PROJDIR}/${v}`, fromRel)) return 'sensitive'
+  }
+  return unresolved ? 'unresolved' : null
 }
 
 /** Is a file written here run (or read as configuration) by a later build, an IDE or the shell? */
@@ -1184,7 +1240,7 @@ function sensitiveWrite(world, value, fromRel) {
 
 function taskSteps(world, doc, el, ex, out) {
   const t = el.local
-  if (t === 'exec') for (const c of attrAll(el, 'command')) out.steps.push(commandStep('exec', doc, el, c, ex))
+  if (t === 'exec') for (const c of attrAll(el, 'command')) out.steps.push(commandStep(world, 'exec', doc, el, c, ex))
   if (t === 'downloadfile') {
     // In a package, a download during the build is the campaign's first stage; in the repo it is MSBUILD-DOWNLOAD.
     out.steps.push(step('download', doc, el, `<DownloadFile SourceUrl="${attr(el, 'sourceurl') ?? ''}"`, { dangerous: world.kind === 'package' }))
@@ -1196,8 +1252,9 @@ function taskSteps(world, doc, el, ex, out) {
     const free = []
     for (const d of dests.flatMap(a => attrAll(el, a))) {
       const r = ex.expand(d, doc.rel)
-      if ([d, ...r.values.map(unescapeMsbuild)].flatMap(c => c.split(';')).some(c => sensitiveWrite(world, c.trim(), doc.rel))) { hit = d; break }
-      if (r.opaque || r.approx) unresolved ??= d
+      const v = writeVerdict(world, d, r, ex, doc.rel)
+      if (v === 'sensitive') { hit = d; break }
+      if (v === 'unresolved') unresolved ??= d
       for (const n of r.free) free.push(n)
     }
     if (hit !== null) out.steps.push(step('write', doc, el, `<${el.name} ${hit.slice(0, 160)}`, { dangerous: true, code: true }))
@@ -1255,9 +1312,12 @@ function usingTaskStep(world, doc, el, ex, out) {
   // same name shipped next to the build file does.
   const fx = file !== '' ? ex.expand(file, doc.rel) : { values: [], incomplete: false, opaque: false, free: [] }
   const shipped = fx.values.some(v => !v.startsWith(SDKDIR))
+  // In the repo, a task DLL counts as a program to report high only when it is committed (otherwise it is
+  // built from the repo's own source, or comes from a package that is inspected on its own).
+  const committed = world.kind === 'repo' ? fx.values.some(v => resolveAll(world, v, doc.rel).some(x => x.rel !== undefined && world.find(x.rel).length > 0)) : shipped
   if ((MSBUILD_TASK_ASSEMBLY.test(file) && !shipped) || (!file && /^Microsoft\.Build\.Tasks(\.|,|$)/i.test(name))) return
   // A task DLL the package ships (or the repo commits) is a program like any other (round 2, H9).
-  out.steps.push(step('task', doc, el, evidence, { code: true, binary: shipped, exe: shipped, value: file || undefined, unresolved: Boolean(fx.opaque || fx.approx), free: fx.free }))
+  out.steps.push(step('task', doc, el, evidence, { code: true, binary: shipped, exe: committed, value: file || undefined, unresolved: Boolean(fx.opaque || fx.approx), free: fx.free }))
 }
 
 /** packages/<id>.<version>/<rest>: NuGet's packages.config folder ($(SolutionDir)packages), where restore puts each package (round 2, C3, M3). */
@@ -1304,7 +1364,7 @@ function analyzeWorld(world, ex) {
       const v = el.text.trim()
       if (!v && !el.children.length) continue
       const value = el.children.length ? innerText(el) : el.text
-      if (BUILD_EVENTS.has(el.local)) out.steps.push(commandStep('event', doc, el, value, ex))
+      if (BUILD_EVENTS.has(el.local)) out.steps.push(commandStep(world, 'event', doc, el, value, ex))
       else if (TOOL_PROPERTY.test(el.local)) {
         const r = ex.expand(el.text, doc.rel)
         out.steps.push(step('tool', doc, el, `<${el.name}>${v.slice(0, 160)}`, { binary: true, exe: true, value: el.text, unresolved: Boolean(r.opaque || r.approx), free: r.free }))
@@ -1694,7 +1754,7 @@ function repoFindings(world, a, findings) {
       // content.js judged this file on its raw text. When decoding references (-&#101;nc) or expanding
       // properties ($(T) is a committed DLL) shows a download, a LOLBin or a program, say so (review M3).
       const execs = run.filter(s => s.kind === 'exec' && (s.dangerous || s.exe))
-      if ((execs.length || committedTasks.length) && msbuildExecSeverity(doc.text).severity !== 'high') {
+      if ((execs.length || committedTasks.length) && msbuildExecSeverity(doc.text, { rel, committed: p => world.find(p).length > 0 }).severity !== 'high') {
         findings.add({ id: 'MSBUILD-EXEC', severity: 'high', file: rel, evidence: (execs[0] ?? committedTasks[0]).evidence,
           title: execs.length ? 'Build file runs a program, a download or a LOLBin once its properties and escapes are worked out' : 'Build file loads custom build tasks from a DLL committed to the repo',
           detail: 'Read as MSBuild reads it (character references decoded, $(Properties) expanded), this build file downloads, uses encoded PowerShell or a LOLBin, runs a DLL/EXE, or loads a task DLL committed to the repo, on every `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })

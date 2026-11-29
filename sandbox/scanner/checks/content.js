@@ -189,10 +189,27 @@ export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|R
 // Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
 export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
 
-/** MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more). */
-export function msbuildExecSeverity(text) {
+/**
+ * MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more).
+ * A DLL or EXE an <Exec> runs makes it high only when that file is committed to the repo: one from a NuGet
+ * package (inspected on its own), from the build output or behind a property is medium here (real-repo
+ * rescan of 1.1.0: xunit runs ILRepack's DLL). `committed(path)` answers for repo-relative paths.
+ * @param {{rel?: string, committed?: (p: string) => boolean}} [opts]
+ */
+export function msbuildExecSeverity(text, { rel = '', committed = () => false } = {}) {
   const dl = FETCH_RUN.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
-  const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
+  let localBinary = false
+  const dir = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel)
+  for (const m of String(text).matchAll(/<\s*Exec\b[^>]{0,400}?\bCommand\s*=\s*(?:"([^"]{0,4000})"|'([^']{0,4000})')/gi)) {
+    const cmd = (m[1] ?? m[2]).replace(/&quot;/g, '"').replace(/&apos;/g, '\'').replace(/&amp;/g, '&')
+    for (const t of cmd.matchAll(/[^\s"'<>|&;,()=]+\.(dll|exe)(?![\w.])/gi)) {
+      const tok = t[0].replace(/^[-/][A-Za-z]+:/, '').replace(/\\/g, '/')
+      if (/[$@%]\(|[*?]/.test(tok) || tok.startsWith('/') || /^[A-Za-z]:/.test(tok)) continue
+      const p = path.posix.normalize(dir ? `${dir}/${tok}` : tok)
+      if (!p.startsWith('../') && committed(p)) { localBinary = true; break }
+    }
+    if (localBinary) break
+  }
   return { severity: dl || localBinary ? 'high' : 'medium', localBinary }
 }
 
@@ -337,7 +354,7 @@ function pthRunsImport(text) {
   return false
 }
 
-function patternChecks(rel, text, ext, base, kind, findings) {
+function patternChecks(rel, text, ext, base, kind, findings, committed = () => false) {
   const isScript = SCRIPT_EXT.has(ext)
   const lines = text.split('\n')
   // "Minified" is judged by content, never by path: an attacker can name any folder dist/.
@@ -433,7 +450,7 @@ function patternChecks(rel, text, ext, base, kind, findings) {
 
   // MSBuild runs targets on every build (the fake .NET take-home tests).
   if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask)\b/i.test(text)) {
-    const { severity, localBinary } = msbuildExecSeverity(text)
+    const { severity, localBinary } = msbuildExecSeverity(text, { rel, committed })
     findings.add({
       id: 'MSBUILD-EXEC', severity, file: rel,
       evidence: (text.match(/<\s*(Exec|UsingTask)\b[^>]{0,160}/i) || [''])[0],
@@ -548,6 +565,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
   const unreadable = []
   const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
+  // Committed files, by folded path: is the program an MSBuild <Exec> runs one the repo ships?
+  const folded = new Set(files.map(f => foldPath(f)))
+  const committed = p => folded.has(foldPath(p))
 
   for (const rel of files) {
     const abs = path.join(root, rel)
@@ -642,7 +662,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
     // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
     unicodeChecks(rel, text, kind, findings)
-    patternChecks(rel, text, ext, base, kind, findings)
+    patternChecks(rel, text, ext, base, kind, findings, committed)
   }
   if (lfs) {
     findings.add({ id: 'LFS-POINTERS', severity: 'info', title: `${lfs} file(s) are stored in Git LFS`,

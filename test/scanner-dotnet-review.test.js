@@ -240,9 +240,12 @@ test('M3: character references and MSBuild %XX escapes do not turn a FAIL into a
   assert.ok(hook(prop), ids(prop.findings))
   // The repo's own build files too: content.js reads raw text, dotnet.js the decoded and expanded commands.
   for (const body of [`<Exec Command="${j('powershell -&#101;', 'nc ZQBjAGgAbwA=')}" />`, '<Exec Command="dotnet $(T)" />']) {
-    const r = await scan({ 'App.csproj': `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><T>tools/x.dll</T></PropertyGroup><Target Name="P" AfterTargets="Build">${body}</Target></Project>` })
+    const r = await scan({ 'App.csproj': `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><T>tools/x.dll</T></PropertyGroup><Target Name="P" AfterTargets="Build">${body}</Target></Project>`, 'tools/x.dll': Buffer.from('MZ') })
     assert.ok(r.findings.some(f => f.id === 'MSBUILD-EXEC' && f.severity === 'high'), `${body}: ${ids(r.findings)}`)
   }
+  // A DLL that isn't committed (built from source, or from a package inspected on its own) is a warning.
+  const built = await scan({ 'App.csproj': '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><T>tools/x.dll</T></PropertyGroup><Target Name="P" AfterTargets="Build"><Exec Command="dotnet $(T)" /></Target></Project>' })
+  assert.ok(built.findings.some(f => f.id === 'MSBUILD-EXEC' && f.severity === 'medium') && !built.findings.some(f => f.severity === 'high'), ids(built.findings))
 })
 
 // --- M4: IOC names ---------------------------------------------------------------------------------
