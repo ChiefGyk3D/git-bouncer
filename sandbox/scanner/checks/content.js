@@ -18,8 +18,12 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
+import { foldPath } from '../paths.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
+// Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
+// the scanner has, and these are the files where that matters. Anything still cut off is reported.
+export const MAX_CODE_FILE_BYTES = 16 * 1024 * 1024
 const MAX_TOTAL_BYTES = 400 * 1024 * 1024
 const MAX_FILES = 60000 // distinct, non-empty files
 const MAX_ENTRIES = 400000 // directory entries we're willing to list at all
@@ -50,6 +54,8 @@ const MAGIC = {
   wasm: [[0x00, 0x61, 0x73, 0x6d]],
   zip: [[0x50, 0x4b, 0x03, 0x04], [0x50, 0x4b, 0x05, 0x06]],
 }
+// Looked up with hasOwn: a file named x.constructor or x.__proto__ must not find Object's own properties.
+const magicOf = ext => (Object.hasOwn(MAGIC, ext) ? MAGIC[ext] : undefined)
 const FONT_EXT = new Set(['woff', 'woff2', 'ttf', 'otf', 'eot', 'llf'])
 
 const startsWith = (buf, sig, at = 0) => sig.every((b, i) => buf[at + i] === b)
@@ -58,7 +64,7 @@ const startsWith = (buf, sig, at = 0) => sig.every((b, i) => buf[at + i] === b)
 function isRealFont(buf, ext, size) {
   if (ext === 'llf') return false // not a real font format; PolinRider used it as a disguise
   if (ext === 'eot') return buf.length > 36 && buf[34] === 0x4c && buf[35] === 0x50 && buf.readUInt32LE(0) === size // "LP" magic + EOTSize
-  if (!(MAGIC[ext] || []).some(sig => startsWith(buf, sig))) return false
+  if (!(magicOf(ext) || []).some(sig => startsWith(buf, sig))) return false
   if (ext === 'woff' || ext === 'woff2') return buf.length >= 12 && buf.readUInt32BE(8) === size // header's total-length field
   // TrueType/OpenType: a sane table count, and room for the table directory.
   if (buf.length < 12) return false
@@ -98,10 +104,25 @@ function decode(buf) {
 
 const CODEISH = /[;(){}=]|\b(require|import|eval|exec|Function|fetch|http|atob|Buffer|subprocess|base64)\b/
 
+// Characters that render as nothing: whitespace of every kind (\s covers NBSP, em space, ideographic
+// space and more), glyphs that are blank without being whitespace (Braille blank, the Hangul fillers),
+// and zero-width code points, which add no width but mustn't break a run either.
+const GAP_RE = /[\s\u2800\u3164\uFFA0\u115F\u1160\p{Default_Ignorable_Code_Point}]/u
+const GAP_BMP = new Uint8Array(0x10000)
+for (let c = 0; c < 0x10000; c++) if (c < 0xd800 || c > 0xdfff) GAP_BMP[c] = GAP_RE.test(String.fromCharCode(c)) ? 1 : 0
+/** Width (in UTF-16 units) of the gap character at i, or 0 if the character there is visible. */
+function gapAt(line, i) {
+  const c = line.charCodeAt(i)
+  if (c < 0xd800 || c > 0xdbff) return GAP_BMP[c]
+  const cp = line.codePointAt(i)
+  return cp > 0xffff && GAP_RE.test(String.fromCodePoint(cp)) ? 2 : 0
+}
+
 /**
- * Longest run of "nothing visible" between two visible characters on one line: whitespace of any kind
- * (including non-breaking and other Unicode spaces) and empty comments used to break up runs.
- * A single pass over the line, so it stays fast on a 2 MiB one-line file.
+ * Longest run of "nothing visible" between two visible characters on one line: whitespace of any kind,
+ * blank-looking glyphs, and comments with nothing visible in them (of any length), which attackers use
+ * to break up a run of spaces. A single pass over the line (a failed comment look-ahead only re-reads
+ * gap characters), so it stays linear on a 16 MiB one-line file.
  * @returns {{len: number, after: string}}
  */
 export function longestHiddenGap(line) {
@@ -109,17 +130,18 @@ export function longestHiddenGap(line) {
   let bestEnd = -1
   let run = 0
   let seenVisible = false
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
-    if (ch === '/' && line[i + 1] === '*') { // an empty or whitespace-only comment counts as gap
+  for (let i = 0; i < line.length;) {
+    if (line.charCodeAt(i) === 0x2f && line.charCodeAt(i + 1) === 0x2a) { // "/*" ... "*/" with only gap inside
       let j = i + 2
-      while (j < line.length && j < i + 12 && /\s/.test(line[j])) j++
-      if (line[j] === '*' && line[j + 1] === '/') { run += j + 2 - i; i = j + 1; continue }
+      for (let w; j < line.length && (w = gapAt(line, j)); j += w);
+      if (line.charCodeAt(j) === 0x2a && line.charCodeAt(j + 1) === 0x2f) { run += j + 2 - i; i = j + 2; continue }
     }
-    if (/\s/.test(ch)) { run++; continue }
+    const w = gapAt(line, i)
+    if (w) { run += w; i += w; continue }
     if (seenVisible && run > best) { best = run; bestEnd = i }
     seenVisible = true
     run = 0
+    i++
   }
   return { len: best, after: bestEnd >= 0 ? line.slice(bestEnd, bestEnd + 120) : '' }
 }
@@ -260,6 +282,16 @@ const NET_USE = /\b(https?\.(get|request)\s*\(|fetch\s*\(|axios\b|XMLHttpRequest
 const HOME_SECRETS = /(os\.homedir|process\.env\.(HOME|USERPROFILE)|~\/\.ssh|\.npmrc|\.gitconfig|\.aws\/credentials|id_rsa|id_ed25519|\.config\/gh)/
 export const CONFIG_FILE = /^(next|vite|vitest|tailwind|postcss|webpack|rollup|babel|jest|nuxt|svelte|astro|eslint|tsup|esbuild|metro|hardhat|prettier|playwright|cypress|docusaurus|remix|quasar|gatsby-(config|node)|karma\.conf|gulpfile|gruntfile)(\.config)?\.(c|m)?(j|t)s$|^\.(eslintrc|prettierrc|babelrc|mocharc|lintstagedrc)\.(c|m)?js$/i
 
+/**
+ * Does a .pth file have a line Python's site module executes? Python decodes it with a BOM allowed and
+ * splits it with str.splitlines(), which also breaks lines at \v, \f, \x1c-\x1e, \x85, U+2028 and U+2029.
+ * Line by line, so it stays linear however the file is padded.
+ */
+function pthRunsImport(text) {
+  for (const line of text.replace(/^\uFEFF/, '').split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/)) if (/^[ \t]*import[ \t]/.test(line)) return true
+  return false
+}
+
 function patternChecks(rel, text, ext, base, kind, findings) {
   const isScript = SCRIPT_EXT.has(ext)
   const lines = text.split('\n')
@@ -349,7 +381,7 @@ function patternChecks(rel, text, ext, base, kind, findings) {
       }
     }
   }
-  if (ext === 'pth' && /^\s*import\s/m.test(text)) {
+  if (ext === 'pth' && pthRunsImport(text)) {
     findings.add({ id: 'PY-PTH-EXEC', severity: 'medium', file: rel, title: '.pth file with an import line',
       detail: 'Lines in .pth files that start with "import" run every time Python starts, once the file is installed into site-packages.' })
   }
@@ -404,23 +436,41 @@ function binaryChecks(rel, buf, ext, findings) {
   return true
 }
 
-/** List files, highest-risk first: auto-run and config locations, then code, then everything else. */
-async function listFiles(root, findings) {
+// Files that editors, AI agents and package managers read and act on by themselves, by folded path.
+const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules|windsurfrules)$|^\.github\/copilot-instructions\.md$|\.pth$|^\.(vscode|devcontainer|claude|cursor|gemini|roo|husky)\/|^\.(mcp|devcontainer)\.json$|\.code-workspace$|(^|\/)(package\.json|\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pnpmfile\.c?m?js|bunfig\.toml|binding\.gyp)$/
+// (Lockfiles aren't listed: the dependency checks read them in full, up to 64 MiB, and report larger ones.
+// Images and fonts in these folders are what they say they are, which the file-type checks verify.)
+const actsOn = rel => {
+  const folded = foldPath(rel)
+  const ext = path.posix.extname(folded).slice(1)
+  return ACTS_ON.test(folded) && !magicOf(ext) && !FONT_EXT.has(ext)
+}
+
+/**
+ * List files, highest-risk first: auto-run and config locations, then code, then everything else.
+ * The order holds even when the listing stops at `maxEntries`, and every folder that can't be listed
+ * is added to `unreadable` (a coverage gap, never a silent skip).
+ */
+async function listFiles(root, findings, maxEntries, unreadable) {
   const out = []
   const queue = ['']
   let entries = 0
   let nmReported = 0
-  while (queue.length) {
+  let overflow = false
+  walk: while (queue.length) {
     const relDir = queue.pop()
     let list
-    try { list = await readdir(path.join(root, relDir), { withFileTypes: true }) } catch { continue }
+    try { list = await readdir(path.join(root, relDir), { withFileTypes: true }) } catch (e) {
+      unreadable.push(`${relDir || '.'}/ (${e?.code || 'error'})`)
+      continue
+    }
     for (const ent of list) {
-      if (++entries > MAX_ENTRIES) return { files: out, overflow: true }
+      if (++entries > maxEntries) { overflow = true; break walk }
       const rel = relDir ? `${relDir}/${ent.name}` : ent.name
       if (ent.isDirectory()) {
         if (ent.name === '.git' && relDir === '') continue
         // These checks run before anything is installed, so any node_modules here was committed.
-        if (ent.name === 'node_modules' && nmReported++ < 5) {
+        if (foldPath(ent.name) === 'node_modules' && nmReported++ < 5) {
           findings.add({ id: 'REPO-COMMITTED-NODE-MODULES', severity: 'medium', file: rel, title: 'node_modules is committed to the repo',
             detail: 'Committed dependencies bypass the lockfile and registry checks, and Node will load them from here. It\'s scanned like the rest of the repo, but nothing verifies where it came from.' })
         }
@@ -431,39 +481,44 @@ async function listFiles(root, findings) {
     }
   }
   const rank = rel => {
-    const base = path.posix.basename(rel).toLowerCase()
-    if (/^\.(vscode|devcontainer|claude|cursor|husky|github|idea)\//.test(rel) || CONFIG_FILE.test(base) || ['package.json', '.npmrc', 'conftest.py', 'setup.py'].includes(base)) return 0
+    const folded = foldPath(rel)
+    const base = path.posix.basename(folded)
+    if (/^\.(vscode|devcontainer|claude|cursor|husky|github|idea)\//.test(folded) || CONFIG_FILE.test(base) || ['package.json', '.npmrc', 'conftest.py', 'setup.py'].includes(base)) return 0
     const ext = path.posix.extname(base).slice(1)
     if (EXEC_EXT.has(ext) || EXEC_NAMES.has(base) || FONT_EXT.has(ext)) return 1
     return 2
   }
   out.sort((a, b) => rank(a) - rank(b))
-  return { files: out, overflow: false }
+  return { files: out, overflow }
 }
 
 /**
  * Walk the repo and run every content check.
+ * @param {{maxEntries?: number}} [opts]  a smaller listing limit, for tests
  * @returns {{files:number, bytes:number, scanned:number, skippedLarge:number, duplicates:number, truncated:boolean}}
  */
-export async function contentChecks(root, findings) {
+export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES } = {}) {
   const stats = { files: 0, bytes: 0, scanned: 0, skippedLarge: 0, duplicates: 0, truncated: false }
   const ioc = iocIndex()
   const seen = new Set()
   let lfs = 0
-  const { files, overflow } = await listFiles(root, findings)
+  const unreadable = []
+  const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
 
   for (const rel of files) {
     const abs = path.join(root, rel)
     // Open first, then stat the open handle: no gap between checking a file and reading it, and
-    // O_NOFOLLOW refuses symlinks outright (there shouldn't be any: links are checked out as files).
-    const fh = await open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null)
+    // O_NOFOLLOW refuses symlinks outright (there shouldn't be any: links are checked out as files,
+    // and the listing above only includes regular files). A file that can't be opened is a gap.
+    const fh = await open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(e => { unreadable.push(`${rel} (${e?.code || 'error'})`); return null })
     if (!fh) continue
     const st = await fh.stat().catch(() => null)
-    if (!st || !st.isFile()) { await fh.close(); continue }
+    if (!st || !st.isFile()) { unreadable.push(`${rel} (not a regular file)`); await fh.close(); continue }
     stats.files++
     const name = path.posix.basename(rel)
-    const base = name.toLowerCase()
+    // Classified by the folded name: "next.config.j<U+017F>" is next.config.js to Node on macOS.
+    const base = foldPath(name)
     const ext = path.posix.extname(base).slice(1)
     if (ioc.files.has(base)) {
       const c = ioc.files.get(base)
@@ -474,18 +529,29 @@ export async function contentChecks(root, findings) {
     if (st.size === 0) { await fh.close(); continue }
     if (stats.scanned >= MAX_FILES || stats.bytes > MAX_TOTAL_BYTES) { await fh.close(); stats.truncated = true; break }
 
+    const kind = kindOf(ext, base)
+    // Files a tool runs or obeys are read up to the code limit, and reported when even that isn't enough:
+    // code, build configs, and the files editors, agents and package managers act on (a padded AGENTS.md or
+    // .pth file must not hide what the rules below look for).
+    const codeOrConfig = kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)
+    const limit = codeOrConfig ? MAX_CODE_FILE_BYTES : MAX_FILE_BYTES
     let buf
     try {
-      const size = Math.min(st.size, MAX_FILE_BYTES)
+      const size = Math.min(st.size, limit)
       buf = Buffer.alloc(size)
       await fh.read(buf, 0, size, 0)
     } finally { await fh.close() }
-    if (st.size > MAX_FILE_BYTES) stats.skippedLarge++
+    if (st.size > limit && codeOrConfig) {
+      findings.add({ id: 'SCAN-LARGE-CODE-FILE', severity: 'medium', file: rel, evidence: `${(st.size / 1024 / 1024).toFixed(1)} MiB`,
+        title: 'A code or config file is too large to scan completely',
+        detail: `Only the first ${MAX_CODE_FILE_BYTES / 1024 / 1024} MiB were checked. Padding a file past a scanner's limit is a known way to hide a payload at the end, and this file runs as code. Treat the result as incomplete.` })
+    } else if (st.size > limit) stats.skippedLarge++
 
-    const kind = kindOf(ext, base)
     // Identical bytes are checked once, unless the name changes what they mean (code, config, fonts).
-    const digest = createHash('sha1').update(buf).digest('hex')
-    if (seen.has(digest) && kind === 'other' && !FONT_EXT.has(ext) && !MAGIC[ext]) { stats.duplicates++; continue }
+    // SHA-256, not SHA-1: with a SHA-1 collision an attacker could make a malicious file look like a
+    // duplicate of a harmless one and skip its checks. (Flagged by Snyk Code at the release gate.)
+    const digest = createHash('sha256').update(buf).digest('hex')
+    if (seen.has(digest) && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) { stats.duplicates++; continue }
     seen.add(digest)
     stats.bytes += buf.length
     stats.scanned++
@@ -502,8 +568,8 @@ export async function contentChecks(root, findings) {
           title: ext === 'llf' ? 'File with the fake font extension .llf' : `.${ext} file that isn't a real font`,
           detail: 'Its first bytes don\'t match any font format. PolinRider hid JavaScript in fake font files named like fa-solid-400.woff2 and fa-solid-300.llf.' })
       }
-    } else if (MAGIC[ext]) {
-      if (MAGIC[ext].some(sig => startsWith(buf, sig))) continue // a real image/archive: nothing else to check
+    } else if (magicOf(ext)) {
+      if (magicOf(ext).some(sig => startsWith(buf, sig))) continue // a real image/archive: nothing else to check
       if (!isLfsPointer(head)) {
         findings.add({ id: 'FILETYPE-MISMATCH', severity: binary ? 'medium' : 'high', file: rel, evidence: binary ? null : excerpt(head, 0, 60),
           title: binary ? `File named .${ext} doesn't look like a .${ext} file` : `File named .${ext} contains text`,
@@ -513,11 +579,11 @@ export async function contentChecks(root, findings) {
 
     // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
     // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
-    if (binary && kind === 'other' && !FONT_EXT.has(ext) && !MAGIC[ext]) continue
+    if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
     const text = decode(buf)
     if (isLfsPointer(text)) {
       lfs++
-      if (kind === 'exec' || CONFIG_FILE.test(base)) {
+      if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
         findings.add({ id: 'LFS-CODE', severity: 'high', file: rel, title: 'Code stored in Git LFS',
           detail: 'The real contents of this code file live on an LFS server, not in the commit, so they weren\'t scanned and the commit hash doesn\'t vouch for them. git-bouncer clones with LFS downloads switched off; don\'t run `git lfs pull` on code you haven\'t checked.' })
       }
@@ -544,11 +610,17 @@ export async function contentChecks(root, findings) {
   }
   if (stats.truncated) {
     findings.add({ id: 'SCAN-TRUNCATED', severity: 'medium', title: 'Repository too large to scan completely',
-      detail: `Scanning stopped after ${MAX_FILES} distinct files or ${MAX_TOTAL_BYTES / 1024 / 1024} MiB. Auto-run locations, config files and code were scanned first; the rest may not have been.` })
+      detail: `Scanning stopped after ${MAX_FILES} distinct files, ${MAX_TOTAL_BYTES / 1024 / 1024} MiB or ${maxEntries} listed files and folders. Auto-run locations, config files and code were scanned first; the rest may not have been.` })
+  }
+  if (unreadable.length) {
+    findings.add({ id: 'SCAN-UNREADABLE', severity: 'medium', file: unreadable[0].replace(/ \([^)]*\)$/, ''),
+      evidence: unreadable.slice(0, 5).join(', ') + (unreadable.length > 5 ? ` (+${unreadable.length - 5} more)` : ''),
+      title: `${unreadable.length} file(s) or folder(s) could not be read`,
+      detail: 'They were not scanned. In a fresh checkout every file should be readable, so this is unusual. Treat the result as incomplete.' })
   }
   if (stats.skippedLarge) {
-    findings.add({ id: 'SCAN-LARGE-FILES', severity: 'info', title: `${stats.skippedLarge} file(s) larger than 2 MiB were only partly scanned`,
-      detail: 'The first 2 MiB of each was checked.' })
+    findings.add({ id: 'SCAN-LARGE-FILES', severity: 'info', title: `${stats.skippedLarge} data file(s) larger than 2 MiB were only partly scanned`,
+      detail: 'The first 2 MiB of each was checked. (Code and config files are read up to 16 MiB, and reported on their own if they are larger.)' })
   }
   return stats
 }

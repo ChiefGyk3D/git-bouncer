@@ -8,7 +8,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { run } from './proc.js'
+import { run, which } from './proc.js'
 
 const MANIFESTS = {
   npm: ['package.json', 'package-lock.json', 'npm-shrinkwrap.json'],
@@ -18,11 +18,26 @@ const MANIFESTS = {
 
 /** Is the Snyk CLI installed and signed in? (`snyk whoami` doesn't use test quota.) */
 export async function snykReady() {
-  const r = await run('snyk', ['whoami', '--experimental'], { timeoutMs: 20_000 })
+  const bin = await which('snyk')
+  if (!bin) return false
+  const r = await run(bin, ['whoami', '--experimental'], { timeoutMs: 20_000 })
   return r.code === 0
 }
 
-/** @returns {Promise<{ran: boolean, findings: object[], note?: string}>} */
+/**
+ * You asked for Snyk and it couldn't finish. A coverage gap, so the result is incomplete rather than
+ * looking as if Snyk had found nothing.
+ */
+export function snykUnavailable(reason) {
+  return { id: 'SNYK-UNAVAILABLE', severity: 'medium', title: 'Snyk could not complete', evidence: String(reason).slice(0, 300),
+    detail: 'You asked for a Snyk test, and it did not run to the end, so its results are missing. Treat the result as incomplete.' }
+}
+
+/**
+ * Only called when Snyk was asked for. Anything that stops it is reported as SNYK-UNAVAILABLE; a repo with
+ * no npm, yarn or pnpm project simply has nothing for this check to test.
+ * @returns {Promise<{ran: boolean, findings: object[], note?: string}>}
+ */
 export async function snykTest({ runtime, session, packageManager }) {
   const files = MANIFESTS[packageManager?.kind]
   if (!files) return { ran: false, findings: [], note: 'Snyk was skipped: no npm, yarn or pnpm project found.' }
@@ -33,12 +48,18 @@ export async function snykTest({ runtime, session, packageManager }) {
       const text = await runtime.readFile(session, f, 50 * 1024 * 1024)
       if (text !== null) { await writeFile(path.join(dir, f), text, { mode: 0o600 }); copied++ }
     }
-    if (copied < 2) return { ran: false, findings: [], note: 'Snyk was skipped: manifest or lockfile missing.' }
-    const r = await run('snyk', ['test', '--json'], { cwd: dir, timeoutMs: 10 * 60_000 })
+    if (copied < 2) {
+      return { ran: false, findings: [snykUnavailable('the manifest or lockfile could not be copied out of the sandbox (missing, or over 50 MiB)')],
+        note: 'Snyk could not run: the manifest or lockfile could not be copied out of the sandbox.' }
+    }
+    const bin = await which('snyk')
+    if (!bin) return { ran: false, findings: [snykUnavailable('the snyk CLI was not found')], note: 'Snyk could not run: the snyk CLI was not found.' }
+    const r = await run(bin, ['test', '--json'], { cwd: dir, timeoutMs: 10 * 60_000 })
     let data
     try { data = JSON.parse(r.stdout) } catch { data = null }
-    if (!data || (r.code !== 0 && r.code !== 1)) {
-      return { ran: false, findings: [{ id: 'SNYK-UNAVAILABLE', severity: 'low', title: 'Snyk could not complete', detail: String(data?.error || r.stderr || '').slice(0, 300) }] }
+    if (r.truncated || r.timedOut || !data || typeof data !== 'object' || (r.code !== 0 && r.code !== 1)) {
+      const why = r.timedOut ? 'snyk test timed out' : r.truncated ? 'snyk test printed more output than git-bouncer reads' : String(data?.error || r.stderr || `snyk test exited with code ${r.code}`)
+      return { ran: false, findings: [snykUnavailable(why)], note: 'Snyk could not complete; its results are missing.' }
     }
     const vulns = Array.isArray(data.vulnerabilities) ? data.vulnerabilities : []
     const findings = []

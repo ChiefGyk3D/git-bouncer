@@ -17,7 +17,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { run } from '../proc.js'
+import { run, which } from '../proc.js'
 
 export const SANDBOX_DIR = fileURLToPath(new URL('../../sandbox/', import.meta.url))
 export const LABEL = 'dev.git-bouncer.sandbox=1'
@@ -32,9 +32,18 @@ const MINIMAL_ENV = () => {
 
 /** The exact `run` flags. Exported so tests (and curious readers) can see them in one place. */
 export function runArgs({ name, image, workSize = '3g' }) {
+  return ['run', '--detach', '--name', name, ...sandboxFlags({ workSize }), image]
+}
+
+/**
+ * The hardening every sandbox gets, local or in the cloud (src/runtimes/gcp.js and aws.js use this
+ * too), so the two can't drift apart. `--init` makes a tiny init process PID 1: it reaps orphaned
+ * processes, and keeps the scanner's own command line out of the fixed, well-known /proc/1/cmdline.
+ * `--pull=never` means a missing image is an error, never a download of a look-alike name.
+ */
+export function sandboxFlags({ workSize = '3g' } = {}) {
   return [
-    'run', '--detach', '--init',
-    '--name', name,
+    '--init',
     '--label', LABEL,
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
@@ -48,7 +57,6 @@ export function runArgs({ name, image, workSize = '3g' }) {
     '--cpus', '2',
     '--network', 'bridge',
     '--pull=never',
-    image,
   ]
 }
 
@@ -78,7 +86,13 @@ export async function sandboxHash(dir = SANDBOX_DIR) {
  */
 export function createContainerRuntime(engine, { exec = run, onLog = () => {} } = {}) {
   if (engine !== 'docker' && engine !== 'podman') throw new Error(`unknown engine ${engine}`)
-  const cli = (args, o = {}) => exec(engine, args, { env: MINIMAL_ENV(), ...o })
+  // The engine is found once, on trusted PATH entries only (never the current folder or node_modules).
+  let bin
+  const cli = async (args, o = {}) => {
+    if (bin === undefined) bin = (await which(engine)) ?? null
+    if (!bin) return { code: -1, stdout: '', stderr: `${engine} not found`, error: Object.assign(new Error(`${engine} not found`), { code: 'ENOENT' }) }
+    return exec(bin, args, { env: MINIMAL_ENV(), ...o })
+  }
 
   return {
     name: engine,

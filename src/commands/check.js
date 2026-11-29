@@ -2,48 +2,99 @@
 
 import { randomBytes } from 'node:crypto'
 import { rm } from 'node:fs/promises'
-import { detectContainerRuntime, createContainerRuntime } from '../runtimes/container.js'
+import { detectContainerRuntime, createContainerRuntime, SANDBOX_DIR } from '../runtimes/container.js'
 import { createCodespaceRuntime } from '../runtimes/codespace.js'
+import { createGcpRuntime } from '../runtimes/gcp.js'
+import { createAwsRuntime } from '../runtimes/aws.js'
+import { offerInstall } from '../runtimes/install-offer.js'
 import { extractReport } from '../report.js'
 import { computeVerdict, EXIT } from '../verdict.js'
 import { handoff, HandoffError } from '../handoff.js'
-import { snykReady, snykTest } from '../snyk.js'
+import { idCheck as realIdCheck } from '../idcheck/index.js'
+import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
+import { COVERAGE_GAPS } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
-// Findings that mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
-const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL', 'DEP-INSTALL-FAILED',
-  'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED'])
+// COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
+// mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
 
-/** Placeholder until the ID check (#2) is wired in: offline checks only. */
+/** The ID check (src/idcheck): look-alikes, known-bad repos and reputation, before anything downloads. */
 async function runIdCheck(target, deps) {
-  if (deps.idCheck) return deps.idCheck(target)
-  return { findings: [], facts: {}, complete: true }
+  try {
+    const r = await (deps.idCheck ?? realIdCheck)(target)
+    return { findings: r.findings ?? [], facts: r.facts ?? {}, complete: r.complete === true }
+  } catch (e) {
+    // Never let an ID-check bug turn into a pass: report it as an incomplete check.
+    return { findings: [{ id: 'ID-API-UNAVAILABLE', severity: 'low', title: 'The ID check could not run', detail: String(e && e.message ? e.message : e).slice(0, 300) }], facts: {}, complete: false }
+  }
 }
+
+/** One line about the publisher, from public GitHub metadata (all values are re-sanitized on print). */
+function describePublisher(facts) {
+  const parts = []
+  if (facts.ownerType) parts.push(facts.ownerType === 'Organization' ? 'organization' : 'personal account')
+  if (facts.ownerCreatedAt) parts.push(`since ${String(facts.ownerCreatedAt).slice(0, 10)}`)
+  // "Verified" is GitHub's domain verification. The website field itself is free text the owner typed,
+  // so it is not repeated here as if it were verified.
+  if (facts.verifiedOrg) parts.push('organization with a GitHub-verified domain')
+  if (Number.isFinite(facts.stars)) parts.push(`${facts.stars} stars`)
+  if (facts.latestRelease) parts.push(`latest release ${facts.latestRelease}`)
+  return parts.join(', ')
+}
+
+const CLOUD = { gcp: createGcpRuntime, aws: createAwsRuntime }
 
 async function pickRuntime(options, deps) {
   if (deps.runtime) return { runtime: deps.runtime, reasons: [] }
   const explicit = options.runtime
   if (explicit === 'docker' || explicit === 'podman' || explicit === 'codespace') {
-    const rt = explicit === 'codespace' ? createCodespaceRuntime({ onLog: deps.onLog }) : createContainerRuntime(explicit, { onLog: deps.onLog })
+    const rt = explicit === 'codespace' ? (deps.createCodespace ?? createCodespaceRuntime)({ onLog: deps.onLog }) : createContainerRuntime(explicit, { onLog: deps.onLog })
     const a = await rt.available()
-    return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [a.reason] }
+    return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [explicit === 'codespace' ? `Codespaces: ${a.reason}` : a.reason] }
+  }
+  const cloud = deps.cloud ?? CLOUD
+  if (cloud[explicit]) {
+    const rt = cloud[explicit]({ onLog: deps.onLog })
+    const a = await rt.available()
+    return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [`${explicit}: ${a.reason}`] }
   }
   if (explicit) return { runtime: null, reasons: [`the ${explicit} runtime is not available in this version yet`] }
-  const local = await detectContainerRuntime({ onLog: deps.onLog })
+  const local = await (deps.detectLocal ?? detectContainerRuntime)({ onLog: deps.onLog })
   if (local.runtime) return local
-  // No local engine: offer a throwaway Codespace, but only with consent (it uses the user's quota).
-  const cs = createCodespaceRuntime({ onLog: deps.onLog })
-  const a = await cs.available()
-  if (a.ok && await deps.prompter.confirm('No Docker or Podman here. Use a throwaway GitHub Codespace instead? (It uses your Codespaces allowance and is deleted afterwards.)', { defaultYes: true, safeAnswer: false })) {
-    return { runtime: cs, reasons: [] }
+  // No local engine. Each fallback runs on the user's own account, so each is offered only with a yes,
+  // and the default answer is no: first a throwaway GitHub Codespace (it uses the account's Codespaces
+  // allowance), then a signed-in cloud CLI (it costs money).
+  const reasons = [...(local.reasons ?? [])]
+  const cs = (deps.createCodespace ?? createCodespaceRuntime)({ onLog: deps.onLog })
+  const csa = await cs.available().catch(e => ({ ok: false, reason: String(e?.message ?? e) }))
+  if (csa.ok) {
+    if (await deps.prompter.confirm('No Docker or Podman here, but you\'re signed in to GitHub. Check the repo in a throwaway GitHub Codespace instead? It uses your account\'s Codespaces allowance (which can cost money once the free monthly amount is used up), and the Codespace is deleted afterwards.', { defaultYes: false, safeAnswer: false })) {
+      return { runtime: cs, reasons: [] }
+    }
+    reasons.push('Codespaces: declined')
+  } else reasons.push(`Codespaces: ${csa.reason}`)
+  for (const [name, make] of Object.entries(cloud)) {
+    const rt = make({ onLog: deps.onLog })
+    const a = await rt.available().catch(() => ({ ok: false }))
+    if (a.ok && await deps.prompter.confirm(`No Docker or Podman here, but you're signed in to ${name === 'gcp' ? 'Google Cloud' : 'AWS'}. Run the check there instead? It runs a build in your account, which may cost money.`, { defaultYes: false, safeAnswer: false })) {
+      return { runtime: rt, reasons: [] }
+    }
   }
-  return { runtime: null, reasons: [...local.reasons, `Codespaces: ${a.ok ? 'declined' : a.reason}`] }
+  return { runtime: null, reasons }
+}
+
+/** Print exactly what a cloud runtime would run, without running anything. */
+async function printPlan(runtime, target, options, stdout) {
+  const p = await runtime.plan({ url: target.url, ref: options.ref, nonce: '0'.repeat(32), sandboxDir: SANDBOX_DIR })
+  stdout.write(`${JSON.stringify({ runtime: runtime.name, steps: p.steps, files: p.files, notes: p.notes }, null, 2)}\n`)
 }
 
 /**
  * @param {{command: 'scan'|'clone', target: object, dir: string|null, options: object}} cmd
- * @param {{out: object, prompter: object, stdout: object, version: string, idCheck?: Function, runtime?: object}} deps
+ * @param {{out: object, prompter: object, stdout: object, version: string, idCheck?: Function, runtime?: object,
+ *          snyk?: {installed: () => Promise<boolean>, ready: () => Promise<boolean>, test: Function}}} deps
+ *   snyk: replaces the Snyk CLI (tests use this so they never spend real Snyk tests)
  */
 export async function check(cmd, deps) {
   const { out, prompter, stdout, version } = deps
@@ -73,6 +124,8 @@ export async function check(cmd, deps) {
     out.step('ID check: who published this, and is it who it claims to be?')
     const id = await runIdCheck({ ...target, ref: options.ref }, deps)
     all.push(...id.findings)
+    const who = describePublisher(id.facts)
+    if (who) out.note(clean(who, { max: 200 }))
     if (id.findings.length) out.findings(id.findings)
     else out.note('no problems with the publisher found')
     const early = computeVerdict(id.findings, { complete: true })
@@ -85,14 +138,33 @@ export async function check(cmd, deps) {
 
     // 2. Pat-down in the sandbox.
     out.line()
+    // A dry run only prints the cloud plan: it works before the cloud setup exists, so you can see what it needs.
+    if (options.dryRun) {
+      if (!CLOUD[options.runtime]) { out.note('--dry-run only applies to --runtime gcp or aws.'); return EXIT.ERROR }
+      await printPlan(CLOUD[options.runtime]({}), target, options, stdout)
+      const a = await CLOUD[options.runtime]({}).available().catch(e => ({ ok: false, reason: e.message }))
+      if (!a.ok) out.note(`Not runnable yet: ${a.reason}`)
+      out.note('Dry run: nothing was checked, so this exits 2, never 0.')
+      return EXIT.ERROR
+    }
     out.step('Pat-down: cloning into a throwaway sandbox with none of your credentials')
     const picked = await pickRuntime(options, { ...deps, onLog: s => out.progress(s) })
     runtime = picked.runtime
     if (!runtime) {
-      out.note(`No sandbox runtime is available: ${picked.reasons.join('; ')}.`)
-      out.note('Install Podman (free, open source, no account) or Docker, then run this again. `bouncer doctor` shows what was found.')
+      out.note(`No sandbox runtime is available: ${picked.reasons.map(r => String(r).replace(/[.\s]+$/, '')).join('; ')}.`)
+      if (!options.runtime) {
+        const offer = await offerInstall({
+          interactive: prompter.interactive,
+          confirm: (q, o) => prompter.confirm(q, o),
+          choose: prompter.choose ? (q, opts) => prompter.choose(q, opts) : undefined,
+          out: s => out.line(s),
+        })
+        for (const step of offer.nextSteps || []) out.note(step)
+        if (offer.installed) out.note('Installed. Run the same bouncer command again to check the repo.')
+      }
       return EXIT.ERROR
     }
+
     out.note(`using ${runtime.describe()}`)
     if (runtime.sweepStale) await runtime.sweepStale().catch(() => 0)
     const image = runtime.ensureImage ? await runtime.ensureImage(version) : null
@@ -100,10 +172,10 @@ export async function check(cmd, deps) {
     let result
     try {
       // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it.
-      result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, onSession: s => { session = s } })
-    } catch (e) {
-      session = e.session ?? session
-      throw e
+      result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, sandboxDir: SANDBOX_DIR, onSession: s => { session = s } })
+    } finally {
+      // onSession already registered the sandbox before it started, so cleanup never depends on the
+      // error object. (Reading the session from a caught exception was redundant; Snyk Code flagged it.)
     }
     session = result.session
     const { report, complete, problems } = extractReport(result.reportText, nonce)
@@ -115,14 +187,24 @@ export async function check(cmd, deps) {
       out.note(`The sandbox could not check this repo: ${clean(report.error)}${report.errorDetail ? ` (${clean(report.errorDetail, { max: 200 })})` : ''}`)
     }
 
-    // 3. Optional Snyk, on copies of the manifests only (the token never enters the sandbox).
-    if (report && report.status === 'ok' && options.snyk !== false && await has('snyk') && await snykReady()) {
-      const wanted = options.snyk === true || await prompter.confirm('Snyk is set up here. Also run `snyk test` on the dependency manifests? (It counts toward your Snyk plan\'s monthly test limit.)', { defaultYes: false })
-      if (wanted) {
-        out.step('Snyk: testing copies of the manifest and lockfile (your token stays on this machine)')
-        const s = await snykTest({ runtime, session, packageManager: report.packageManager })
-        all.push(...s.findings)
-        if (s.note) out.note(s.note)
+    // 3. Optional Snyk, on copies of the manifests only (the token never enters the sandbox). Asked for
+    //    with --snyk (or a yes below) and unable to finish is a coverage gap, never a silent skip.
+    const snyk = deps.snyk ?? { installed: () => has('snyk'), ready: snykReady, test: snykTest }
+    if (report && report.status === 'ok' && options.snyk !== false) {
+      const installed = await snyk.installed()
+      const ready = installed && await snyk.ready()
+      if (!ready && options.snyk === true) {
+        const why = installed ? 'the snyk CLI is not signed in (run: snyk auth)' : 'the snyk CLI is not installed'
+        out.note(`You asked for Snyk, but ${why}. The result is incomplete without it.`)
+        all.push(snykUnavailable(why))
+      } else if (ready) {
+        const wanted = options.snyk === true || await prompter.confirm('Snyk is set up here. Also run `snyk test` on the dependency manifests? (It counts toward your Snyk plan\'s monthly test limit.)', { defaultYes: false })
+        if (wanted) {
+          out.step('Snyk: testing copies of the manifest and lockfile (your token stays on this machine)')
+          const s = await snyk.test({ runtime, session, packageManager: report.packageManager })
+          all.push(...s.findings)
+          if (s.note) out.note(s.note)
+        }
       }
     }
 
@@ -143,10 +225,11 @@ export async function check(cmd, deps) {
     // 4. Clone: ask before anything touches this machine.
     out.line()
     if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
-      out.note(`Some checks couldn't finish (${gaps.map(g => g.id).join(', ') || 'see above'}). Nothing bad was found, but this is not a clean result.`)
+      out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
     if (v.verdict === 'fail' || (v.verdict === 'incomplete' && !(report && report.status === 'ok'))) {
-      const del = await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
+      // A cloud build is already gone when it finishes; only a local sandbox can be kept to look around.
+      const del = CLOUD[runtime.name] ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
         out.note(`Kept. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
