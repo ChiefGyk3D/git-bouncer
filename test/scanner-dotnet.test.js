@@ -153,14 +153,16 @@ test('a realistic clean project (central package management, SourceLink, xunit, 
   assert.equal(r.result.packages, 6)
 })
 
-test('the same build files from an unverified owner are a warning, not a pass', async () => {
+test('the same build files from a little-known owner: a task DLL it ships is a FAIL, its analyzers and scripts a warning', async () => {
   const pkg = makeNupkg({ id: 'Acme.Tasks', version: '1.0.0', files: {
     'build/Acme.Tasks.targets': '<Project><UsingTask TaskName="Gen" AssemblyFile="x.dll" /></Project>',
     'analyzers/dotnet/cs/Acme.dll': Buffer.from('MZ'),
     'tools/init.ps1': 'Write-Host hello',
   } })
   const r = await scan({ 'A.csproj': proj('<PackageReference Include="Acme.Tasks" Version="1.0.0" />') }, { packages: { 'Acme.Tasks@1.0.0': pkg } })
-  for (const id of ['DEP-NUGET-BUILD-HOOK', 'DEP-NUGET-ANALYZER', 'DEP-NUGET-PS-SCRIPT']) {
+  // A task DLL the package ships is a program like any other (1.1.0 review round 2, H9).
+  assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'high'), ids(r.findings))
+  for (const id of ['DEP-NUGET-ANALYZER', 'DEP-NUGET-PS-SCRIPT']) {
     assert.ok(r.findings.some(f => f.id === id && f.severity === 'medium'), `${id}: ${ids(r.findings)}`)
   }
 })
@@ -396,10 +398,12 @@ test('a download-and-run build step is a FAIL however many downloads the package
   assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-BUILD-HOOK' && f.severity === 'high'), ids(r.findings))
 })
 
-test('analyzers and install scripts from well-established packages are noted, from little-known ones a warning', async () => {
+test('analyzers from well-established packages are noted, from little-known ones a warning; install scripts are a warning from either', async () => {
   const pkg = id => makeNupkg({ id, version: '1.0.0', files: { [`analyzers/dotnet/cs/${id}.dll`]: Buffer.from('MZ'), 'tools/install.ps1': 'Write-Host hi' } })
   const files = { 'A.csproj': proj('<PackageReference Include="Big.Gen" Version="1.0.0" /><PackageReference Include="Tiny.Gen" Version="1.0.0" />') }
   const r = await scan(files, { packages: { 'Big.Gen@1.0.0': pkg('Big.Gen'), 'Tiny.Gen@1.0.0': pkg('Tiny.Gen') }, downloads: { 'Big.Gen': 40_000_000, 'Tiny.Gen': 120 } })
-  assert.ok(!r.findings.some(f => /DEP-NUGET-(ANALYZER|PS-SCRIPT)/.test(f.id) && /Big\.Gen/.test(f.evidence)), ids(r.findings))
+  assert.ok(!r.findings.some(f => f.id === 'DEP-NUGET-ANALYZER' && /Big\.Gen/.test(f.evidence)), ids(r.findings))
+  // A download count softens analyzers only, never something that runs on its own (round 2, point 5).
+  assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-PS-SCRIPT' && f.severity === 'medium' && /Big\.Gen/.test(f.evidence)), ids(r.findings))
   assert.ok(r.findings.some(f => f.id === 'DEP-NUGET-ANALYZER' && f.severity === 'medium' && /Tiny\.Gen/.test(f.evidence)), ids(r.findings))
 })

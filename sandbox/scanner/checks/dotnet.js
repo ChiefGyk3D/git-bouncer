@@ -33,10 +33,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
-import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN } from './content.js'
+import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
 import { openZip, nugetContentHash, ZipError } from '../zip.js'
-import { decodeXml, parseXml, descendants, attr, attrAll, innerText, flatText } from '../xml.js'
+import { decodeXml, decodeMsbuild, parseXml, descendants, attr, attrAll, innerText, flatText } from '../xml.js'
 
 export const NUGET_INDEX = 'https://api.nuget.org/v3/index.json'
 
@@ -61,6 +61,8 @@ const MAX_REPO_DOCS = 5000 // MSBuild files in the repo, imports included
 const MAX_CANDIDATES = 32 // values kept per property, and per expanded string
 const MAX_EXPANDED = 1024 * 1024 // characters in one expanded value
 const MAX_REDIRECTS = 5
+const MAX_FUNCTION_DEPTH = 16 // property functions inside property functions
+const MAX_IMPORT_PASSES = 64 // re-reads of every file after its imports changed what a property means
 
 // Unverified packages whose analyzers and build files are well known and expected. Only trusted when
 // nothing in them looks dangerous, and only as downloaded from nuget.org. Additions need a reason.
@@ -81,20 +83,21 @@ const BUILTIN_SDK = /^microsoft\.net\.sdk(\.[a-z0-9]+)*$/i
 const NUGET_HOSTS = /^(api\.nuget\.org|www\.nuget\.org|nuget\.org)$/i
 const NUGET_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/
 // On folded (lowercased) names. Any *.*proj is an MSBuild project: .csproj, .sqlproj, .esproj, .wixproj,
-// .vcxproj, .shproj, .msbuildproj, ... (review finding C5).
+// .vcxproj, .shproj, .msbuildproj, ... (review finding C5). Solutions can list projects under any name (H1).
 const PROJECT_FILE = /\.[^./]*proj$/
+const SOLUTION_FILE = /\.(sln|slnx|slnf)$/
+const SOLUTION_FOLDER_GUID = '2150e333-8fdc-42a3-9474-1a3956d46de8' // a .sln "folder", not a project
 // Imported automatically or by projects: .props/.targets, shared-project .projitems, and the
 // <project>.user file Microsoft.Common.targets imports after the project.
 const IMPORT_FILE = /\.(props|targets|projitems)$|\.[^./]*proj\.user$/
 
-// Build-time behavior that downloads or launches something (shared with content.js's MSBUILD-EXEC).
-const DOWNLOAD_WORDS = /(DownloadFile|Invoke-WebRequest|\biwr\b|DownloadString|\bcurl\b|\bwget\b)/i
-const downloads = s => DOWNLOAD_WORDS.test(s) || urlToProgram(s)
+// Build-time behavior that downloads or launches something: one pattern set with content.js's MSBUILD-EXEC.
+const downloads = s => FETCH_RUN.test(s) || urlToProgram(s)
 // What an inline C# task does that a build step has no business doing: start processes, talk to the
 // network, load or reflect into code, decode payloads. Reflection is here because it hides the rest
 // ("Pro" + "cess" through Type.GetType; review finding on 1.1.0).
 const INLINE_DANGER = /(\bProcess\s*\.|new\s+Process\b|ProcessStartInfo|System\.Diagnostics|WebClient|HttpClient|WebRequest|System\.Net\b|\bSocket\b|TcpClient|DownloadFile|DownloadString|Assembly\s*\.\s*Load|LoadFrom|AppDomain|Activator\s*\.|InvokeMember|GetMethod\s*\(|Type\s*\.\s*GetType\s*\(|\.Invoke\s*\(|System\.Reflection|DllImport|LibraryImport|FromBase64String|Marshal\s*\.|Environment\s*\.\s*GetEnvironmentVariable)/
-const PS_DANGER = /(Invoke-WebRequest|\biwr\b|Invoke-RestMethod|\birm\b|DownloadString|DownloadFile|Invoke-Expression|\biex\b|Start-Process|-enc(odedcommand)?\b|FromBase64String)/i
+const PS_DANGER = new RegExp(`${FETCH_RUN.source}|Start-Process|-enc(odedcommand)?\\b|FromBase64String`, 'i')
 const RESTORE_TARGETS = /(^|;)\s*(Restore|_GenerateRestoreGraph|_GenerateRestoreGraphProjectEntry|CollectPackageReferences|_LoadRestoreGraphEntryPoints|ResolvePackageAssets|CompileDesignTime|CollectResolvedCompilationReferencesDesignTime)\s*(;|$)/i
 // A command that runs a program or script, rather than a tool everyone has.
 const BINARY_REF = /\.(dll|exe|bin|so|dylib|com|scr|ps1|psm1|bat|cmd|sh|py|js|mjs|cjs|vbs|jar|msi)\b|\bdotnet(\.exe)?["']?\s+exec\b/i
@@ -102,17 +105,33 @@ const EXE_REF = /\.(dll|exe)\b/i
 
 // MSBuild properties that run something or decide what runs (review findings C1, C2, C4).
 const BUILD_EVENTS = new Set(['prebuildevent', 'postbuildevent']) // run through <Exec> by Microsoft.Common.targets
-const TOOL_PROPERTY = /(toolpath|toolexe|toolfullpath|tasksassembly|taskassembly|hostpath|executablepath)$|^dotnet_host_path$/ // CscToolPath, CscToolExe, ...
-const IMPORT_PROPERTY = /^(custom(before|after)[a-z]+|forceimport(before|after)[a-z]+|directory(build|packages)(props|targets)path|alternatecommonprops)$/
+const TOOL_PROPERTY = /(toolpath|toolexe|toolfullpath|hostpath|executablepath)$|^dotnet_host_path$/ // CscToolPath, CscToolExe, ...
+const TASK_ASSEMBLY_PROPERTY = /(tasksassembly|taskassembly)$/ // a DLL of custom tasks a <UsingTask> loads
+// Properties whose value is a file MSBuild imports. Any other property whose value is a file that MSBuild
+// could import is followed too (round 2, H2); these are followed whatever the file looks like.
+const IMPORT_PROPERTY = /^(custom(before|after)[a-z]+|forceimport(before|after)[a-z]+|directory(build|packages)(props|targets)path|alternatecommonprops|_directorybuild(props|targets)file|_directorypackagespropsfile|nugetrestoretargets|nugettargets|languagetargets|csharpcoretargetspath|csharpdesigntimetargetspath|visualbasiccoretargetspath|visualbasicdesigntimetargetspath|fsharptargetspath|projectextensionsimport\w*)$/
+// Properties that replace part of MSBuild's or the SDK's own machinery (the files or folders every build
+// imports). Setting one is reported, and the files it points at are read (round 2, H2).
+const MACHINERY_PROPERTY = /^(msbuild(user)?extensionspath(32|64)?|roslyntargetspath|_directorybuild(props|targets)file|_directorypackagespropsfile|nugetrestoretargets|nugettargets|languagetargets|csharpcoretargetspath|csharpdesigntimetargetspath|visualbasiccoretargetspath|visualbasicdesigntimetargetspath|fsharptargetspath|msbuildsdkspath|netcoresdkbundledversionspropspath)$/
+// Of those, the ones naming a folder MSBuild imports from (ImportBefore/ImportAfter, the compiler targets):
+// everything under it is read.
+const MACHINERY_FOLDER = /^(msbuild(user)?extensionspath(32|64)?|roslyntargetspath|msbuildsdkspath)$/
 const RESTORE_PROPERTY = new Set(['restoresources', 'restoreadditionalprojectsources', 'restorepackagespath', 'restorefallbackfolders',
-  'restoreadditionalprojectfallbackfolders', 'restoreconfigfile', 'restorerootconfigdirectory'])
+  'restoreadditionalprojectfallbackfolders', 'restoreconfigfile', 'restorerootconfigdirectory', 'restorerepositorypath', 'restoresolutiondirectory'])
 const SOURCE_PROPERTY = new Set(['restoresources', 'restoreadditionalprojectsources'])
-const FOLDER_PROPERTY = new Set(['restorepackagespath', 'restorefallbackfolders', 'restoreadditionalprojectfallbackfolders'])
-// Tasks that write files, and where a written file runs later: an ImportAfter folder (every build of
-// every project), a .props/.targets the next build imports, an auto-read response file (Directory.Build.rsp,
-// MSBuild.rsp; a tool's own .rsp in obj/ is ordinary), a script or shell profile, the repo's own config.
-const WRITE_TASKS = new Set(['writelinestofile', 'copy', 'move', 'unzip', 'downloadfile', 'zipdirectory'])
-const SENSITIVE_DEST = /\u0000user|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|\.(props|targets|ps1|psm1|bat|cmd|sh|bash|zsh|profile|bashrc|zshrc)(["'\s;]|$)|Directory\.(Build|Packages)\.|(^|[\\/])MSBuild\.rsp|nuget\.config|\.git\/|\.vscode|\.devcontainer|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|~\/|\/etc\/|[\\/]Startup\b/i
+// Tasks that write files, and the parameters naming where (round 2, H8).
+const WRITE_DESTINATIONS = new Map([
+  ['writelinestofile', ['file']], ['copy', ['destinationfiles', 'destinationfolder']], ['move', ['destinationfiles', 'destinationfolder']],
+  ['unzip', ['destinationfolder']], ['downloadfile', ['destinationfolder', 'destinationfilename']], ['zipdirectory', ['destinationfile']],
+  ['xmlpoke', ['xmlinputpath']], ['xsltransformation', ['outputpaths']],
+])
+// Where a written file runs, or changes what runs, later (round 2, M6: only these, so copying run.sh to
+// $(OutDir) or writing Version.props into obj/ is ordinary): MSBuild's ImportBefore/ImportAfter folders and
+// the user-wide MSBuild and NuGet folders, Directory.Build.* and Directory.Packages.props, a project's .user
+// file and the obj/<project>.*.props|targets files MSBuild imports, response files MSBuild reads by itself,
+// any NuGet.Config, git, editor and dev-container config, shell profiles and startup folders. Build files at
+// the repo root or next to a solution are checked in code (sensitiveWrite).
+const SENSITIVE_DEST = /\u0000user|ImportAfter|ImportBefore|MSBuild(User)?ExtensionsPath|Directory\.(Build|Packages)\.|(^|[\\/])(MSBuild|Directory\.Build)\.rsp|nuget\.config|(^|[\\/])\.git([\\/]|$)|(^|[\\/])\.(vscode|devcontainer|idea)([\\/]|$)|\bAppData\b|USERPROFILE|LOCALAPPDATA|\$\(HOME\)|(^|[\s"';])~[\\/]|\/etc\/|[\\/]Startup([\\/]|$)|\.[^.\\/]*proj\.user(["'\s;]|$)|\.[^.\\/]*proj\.[^\\/]*\.(props|targets)(["'\s;]|$)|(^|[\\/])\.(bashrc|zshrc|profile|bash_profile|zprofile)(["'\s;]|$)/i
 const TARGET_CHILDREN = new Set(['propertygroup', 'itemgroup', 'onerror'])
 const STRUCTURE = new Set(['project', 'importgroup', 'choose', 'when', 'otherwise'])
 const MSBUILD_TASK_ASSEMBLY = /(^|[\\/])Microsoft\.Build\.Tasks(\.Core|\.v\d+(\.\d+)?)?\.dll$/i
@@ -133,15 +152,26 @@ const PKGVAR = '\u0000pkg:' // $(PkgSome_Package) (GeneratePathProperty)
 const SDKDIR = '\u0000sdk/' // MSBuild's and the .NET SDK's own folders
 const USERDIR = '\u0000user/' // the user's home, %APPDATA%, the user-wide MSBuild folders
 const PROJDIR = '\u0000project' // the project a package is used by
+const PROJDIRS = '\u0000projdirs' // in the repo, from a file every project imports: each project's own folder
+const OUTDIR = '\u0000out/' // a build output folder ($(OutDir), $(TargetDir), obj/): made by the build
+const ENCODING = '\u0000enc:' // a System.Text.Encoding, as a property function value
 
 // Properties MSBuild or the environment define, which a repo may also set (the values are unioned).
 const WELL_KNOWN = new Map([
-  ['nugetpackageroot', PKGROOT],
+  ['nugetpackageroot', PKGROOT], ['nugetpackagefolders', PKGROOT], // NuGet's package folders (the global one first)
   ['msbuilduserextensionspath', `${USERDIR}MSBuild/`],
   ...['msbuildextensionspath', 'msbuildextensionspath32', 'msbuildextensionspath64', 'msbuildtoolspath', 'msbuildtoolspath32',
     'msbuildtoolspath64', 'msbuildbinpath', 'msbuildsdkspath', 'msbuildtoolsroot', 'msbuildframeworktoolspath', 'netcoretargetingpackroot',
-    'netcoreroot', 'dotnetroot', 'vctargetspath'].map(n => [n, SDKDIR]),
+    'netcoreroot', 'dotnetroot', 'vctargetspath', 'vstoolspath', 'roslyntargetspath', 'msbuildfrombindirectory'].map(n => [n, SDKDIR]),
+  ['dotnethostpath', `${SDKDIR}dotnet`], ['dotnet_host_path', `${SDKDIR}dotnet`],
   ...['userprofile', 'home', 'appdata', 'localappdata'].map(n => [n, USERDIR]),
+  // Folders the SDK sets for every project: where the build writes its output. Not in the repo.
+  ...['outdir', 'outputpath', 'targetdir', 'intermediateoutputpath', 'baseintermediateoutputpath', 'baseoutputpath', 'publishdir',
+    'packageoutputpath', 'msbuildprojectextensionspath', 'projectassetsfile'].map(n => [n, OUTDIR]),
+  // Scalars the SDK sets that build steps use in paths and commands. (Versions are deliberately not here:
+  // a version git-bouncer can't see stays unresolved, so the reference is reported, not skipped.)
+  ['configuration', ['Debug', 'Release']], ['platform', 'AnyCPU'], ['platformname', 'AnyCPU'], ['os', 'Windows_NT'],
+  ['msbuildtoolsversion', 'Current'], ['visualstudioversion', '17.0'], ['targetext', ['.dll', '.exe']],
 ])
 
 /** MSBuild's %XX escapes (%3B is ";", %24 is "$"), as MSBuild unescapes them where values are used. */
@@ -152,30 +182,39 @@ const dirOf = rel => { const d = path.posix.dirname(rel); return d === '.' ? '' 
 /**
  * Where a path written in a build file points, relative to the file it's written in.
  * @returns {{rel: string}|{remote: true}|{pkg: {id: string, version: string|undefined, rest: string}}|
- *   {pkgVar: {name: string, rest: string}}|{user: true}|{outside: true}|null}
+ *   {pkgVar: {name: string, rest: string}}|{user: true}|{sdk: true}|{build: true}|{project: true}|
+ *   {projdirs: string}|{outside: true, up?: number, rest?: string}|null}
+ *   outside with `up`: the path climbs `up` folders above the root, then goes to `rest` (a package's
+ *   ../../<id>/<version>/... reaches another package in NuGet's package folder: round 2, C2).
  */
 export function resolvePath(value, fromRel) {
   const v = unescapeMsbuild(String(value)).trim().replace(/\\/g, '/')
   if (!v) return null
   const normRel = p => {
     const out = []
+    let up = 0
     for (const seg of p.split('/')) {
       if (!seg || seg === '.') continue
-      if (seg === '..') { if (!out.length) return { outside: true }; out.pop() } else out.push(seg)
+      if (seg === '..') { if (out.length) out.pop(); else up++ } else out.push(seg)
     }
-    return { rel: out.join('/') }
+    return up ? { outside: true, up, rest: out.join('/') } : { rel: out.join('/') }
   }
-  if (v.startsWith(ROOT) && !v.includes('\u0000', 1)) return normRel(v.slice(ROOT.length))
-  if (v.startsWith(PKGROOT) && !v.includes('\u0000', 1)) {
+  const only = m => v.startsWith(m) && !v.includes('\u0000', 1)
+  if (only(ROOT)) return normRel(v.slice(ROOT.length))
+  if (only(PKGROOT)) {
     const parts = v.slice(PKGROOT.length).split('/').filter(Boolean)
     return { pkg: { id: parts[0] ?? '', version: parts[1], rest: parts.slice(2).join('/') } }
   }
-  if (v.startsWith(PKGVAR) && !v.includes('\u0000', 1)) {
+  if (only(PKGVAR)) {
     const r = v.slice(PKGVAR.length)
     const slash = r.indexOf('/')
     return { pkgVar: { name: slash === -1 ? r : r.slice(0, slash), rest: slash === -1 ? '' : r.slice(slash + 1).split('/').filter(Boolean).join('/') } }
   }
+  if (only(PROJDIRS)) return { projdirs: v.slice(PROJDIRS.length) }
   if (v.startsWith(USERDIR)) return { user: true }
+  if (v.startsWith(SDKDIR)) return { sdk: true }
+  if (v.startsWith(OUTDIR)) return { build: true }
+  if (v.startsWith(PROJDIR)) return { project: true }
   if (v.includes('\u0000')) return { outside: true }
   if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(v) || v.startsWith('//')) return { remote: true }
   if (/^[A-Za-z]:/.test(v) || v.startsWith('/')) return { outside: true }
@@ -186,50 +225,203 @@ export function resolvePath(value, fromRel) {
 }
 
 /** The properties MSBuild sets for each file, which no file can redefine. */
-function reserved(name, file, kind) {
+function reserved(name, file, kind, isProject) {
   if (!name.startsWith('msbuild')) return undefined
   const dir = dirOf(file)
   const base = path.posix.basename(file)
   const ext = path.posix.extname(base)
   const repo = kind === 'repo'
+  // A repo file that isn't a project (Directory.Build.props, an imported .targets) is evaluated as part of
+  // each project that imports it: its MSBuildProjectDirectory is theirs, not its own (round 2, C3).
+  const projDir = repo ? (isProject ? `${ROOT}${dir ? `/${dir}` : ''}` : PROJDIRS) : PROJDIR
   switch (name) {
     case 'msbuildthisfiledirectory': case 'msbuildthisfiledirectorynoroot': return `${ROOT}/${dir ? `${dir}/` : ''}`
     case 'msbuildthisfile': return base
     case 'msbuildthisfilename': return base.slice(0, base.length - ext.length)
     case 'msbuildthisfileextension': return ext
     case 'msbuildthisfilefullpath': return `${ROOT}/${file}`
-    // In the repo, a project's own folder (for an imported file, its folder is the best guess); in a
-    // package, the project that uses it, which is outside the package.
-    case 'msbuildprojectdirectory': case 'msbuildprojectdirectorynoroot': return repo ? `${ROOT}${dir ? `/${dir}` : ''}` : PROJDIR
-    case 'msbuildprojectfullpath': return repo ? `${ROOT}/${file}` : `${PROJDIR}/project.proj`
-    case 'msbuildprojectfile': return repo ? base : 'project.proj'
-    case 'msbuildprojectname': return repo ? base.slice(0, base.length - ext.length) : 'project'
-    case 'msbuildprojectextension': return repo ? ext : '.proj'
-    case 'msbuildstartupdirectory': return PROJDIR
+    case 'msbuildprojectdirectory': case 'msbuildprojectdirectorynoroot': return projDir
+    case 'msbuildprojectfullpath': return repo && isProject ? `${ROOT}/${file}` : `${projDir}/project.proj`
+    case 'msbuildprojectfile': return repo && isProject ? base : 'project.proj'
+    case 'msbuildprojectname': return repo && isProject ? base.slice(0, base.length - ext.length) : 'project'
+    case 'msbuildprojectextension': return repo && isProject ? ext : '.proj'
+    case 'msbuildstartupdirectory': return repo ? PROJDIRS : PROJDIR
+    case 'msbuildtoolsversion': return 'Current'
     default: return undefined
   }
 }
+
+/** Split a comma-separated argument list at the top level (quotes and parentheses respected). */
+function splitArgs(s) {
+  const out = []
+  let depth = 0
+  let q = null
+  let start = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (q) { if (c === q) q = null; continue }
+    if (c === '\'' || c === '"' || c === '`') q = c
+    else if (c === '(') depth++
+    else if (c === ')') depth--
+    else if (c === ',' && depth === 0) { out.push(s.slice(start, i)); start = i + 1 }
+  }
+  out.push(s.slice(start))
+  return out.length === 1 && out[0].trim() === '' ? [] : out
+}
+
+/** Index of the parenthesis closing the one at `open` (quotes respected), or -1. Linear. */
+function closeParen(t, open) {
+  let depth = 0
+  let q = null
+  for (let j = open; j < t.length; j++) {
+    const c = t[j]
+    if (q) { if (c === q) q = null } else if (c === '\'' || c === '"' || c === '`') q = c
+    else if (c === '(') depth++
+    else if (c === ')' && --depth === 0) return j
+  }
+  return -1
+}
+
+const isRooted = p => p.startsWith('\u0000') || p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:/.test(p)
+function pathCombine(parts) {
+  let out = ''
+  for (const p of parts) {
+    if (p === '') continue
+    if (isRooted(p) || out === '') out = p
+    else out = /[\\/]$/.test(out) ? out + p : `${out}/${p}`
+  }
+  return out
+}
+const SPECIAL_FOLDER = /^(System\.)?(Environment\.)?SpecialFolder\.\w+$/i
+const ENV_HOME = /^(HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_CONFIG_HOME|XDG_DATA_HOME)$/i
+
+/**
+ * The property functions git-bouncer can evaluate: pure string and path functions whose result doesn't
+ * depend on the machine, plus GetPathOfFileAbove (from the files it can see) and the user's folders. A
+ * build that hides a path or a command behind one of these is read as MSBuild reads it (round 2, C3, M1,
+ * H8); anything else is `null`: incomplete, never guessed.
+ * @returns {string[]|null|{incomplete: true, values: string[]}}
+ */
+function callStatic(type, method, args, ctx, file) {
+  const t = type.toLowerCase().replace(/^system\./, '')
+  const m = method.toLowerCase()
+  const a = args
+  if (t === 'io.path') {
+    if (m === 'combine') return [pathCombine(a)]
+    if (m === 'getfullpath') return a.length === 1 ? [a[0]] : null
+    if (m === 'getdirectoryname') return [a[0].replace(/[\\/][^\\/]*$/, '')]
+    if (m === 'getfilename') return [a[0].replace(/^.*[\\/]/, '')]
+    if (m === 'getfilenamewithoutextension') return [a[0].replace(/^.*[\\/]/, '').replace(/\.[^.]*$/, '')]
+    if (m === 'getextension') return [(/\.[^.\\/]*$/.exec(a[0]) ?? [''])[0]]
+    if (m === 'changeextension') return [a[0].replace(/\.[^.\\/]*$/, '') + (a[1] ? (a[1].startsWith('.') ? a[1] : `.${a[1]}`) : '')]
+    if (m === 'directoryseparatorchar' || m === 'altdirectoryseparatorchar') return ['/']
+    return null
+  }
+  if (t === 'msbuild') {
+    if (m === 'normalizepath') return [pathCombine(a)]
+    if (m === 'normalizedirectory') { const p = pathCombine(a); return [/[\\/]$/.test(p) || p === '' ? p : `${p}/`] }
+    if (m === 'ensuretrailingslash') return [a[0] === '' || /[\\/]$/.test(a[0]) ? a[0] : `${a[0]}/`]
+    if (m === 'escape') return [a[0]]
+    if (m === 'unescape') return [unescapeMsbuild(a[0])]
+    if (m === 'valueordefault') return [a[0] !== '' ? a[0] : (a[1] ?? '')]
+    if (m === 'getpathoffileabove' || m === 'getdirectorynameoffileabove') {
+      const [name, start] = m === 'getpathoffileabove' ? [a[0], a[1] ?? reserved('msbuildthisfiledirectory', file)] : [a[1], a[0]]
+      const r = ctx?.fileAbove?.(name, start)
+      if (!r) return null
+      if (m === 'getpathoffileabove') return r
+      return { incomplete: r.incomplete, values: r.values.map(p => p.replace(/[\\/][^\\/]*$/, '')) }
+    }
+    if (/^(getmsbuildextensionspath|getcurrenttoolsdirectory|gettoolsdirectory(32|64)|getmsbuildsdkspath|getvsinstallroot)$/.test(m)) return [SDKDIR]
+    return null
+  }
+  if (t === 'string') {
+    if (m === 'concat') return [a.join('')]
+    if (m === 'copy') return a.length === 1 ? [a[0]] : null
+    if (m === 'join' && a.length >= 2) return [a.slice(1).join(a[0])]
+    return null
+  }
+  if (t === 'environment') {
+    if (m === 'getfolderpath') return a.length >= 1 && SPECIAL_FOLDER.test(a[0].trim()) ? [USERDIR] : null
+    if (m === 'getenvironmentvariable') return a.length === 1 && ENV_HOME.test(a[0].trim()) ? [USERDIR] : null
+    if (m === 'newline') return ['\n']
+    return null
+  }
+  if (t === 'convert' && m === 'frombase64string') {
+    // Decoded to bytes (as latin1 characters); Encoding.X.GetString turns them into text.
+    try { return [Buffer.from(a[0], 'base64').toString('latin1')] } catch { return null }
+  }
+  if (t === 'text.encoding' && /^(utf8|ascii|unicode|bigendianunicode|utf32|latin1|default)$/.test(m) && !a.length) return [`${ENCODING}${m}`]
+  return null
+}
+
+/** Instance methods on a value: the string ones, and Encoding.X.GetString(...). */
+function callMethod(value, method, args) {
+  const m = method.toLowerCase()
+  const a = args
+  if (value.startsWith(ENCODING)) {
+    if (m !== 'getstring' || a.length !== 1) return null
+    const e = value.slice(ENCODING.length)
+    const enc = e === 'unicode' ? 'utf16le' : e === 'ascii' ? 'ascii' : e === 'latin1' ? 'latin1' : e === 'utf32' || e === 'bigendianunicode' ? null : 'utf8'
+    return enc ? Buffer.from(a[0], 'latin1').toString(enc) : null
+  }
+  const chars = s => (s === undefined ? null : new Set(s.replace(/^'|'$/g, '')))
+  const trim = (v, set, start, end) => {
+    let i = 0
+    let j = v.length
+    const hit = c => (set ? set.has(c) : /\s/.test(c))
+    if (start) while (i < j && hit(v[i])) i++
+    if (end) while (j > i && hit(v[j - 1])) j--
+    return v.slice(i, j)
+  }
+  switch (m) {
+    case 'replace': return a.length === 2 && a[0] !== '' ? value.split(a[0]).join(a[1]) : null
+    case 'trim': return trim(value, chars(a[0]), true, true)
+    case 'trimstart': return trim(value, chars(a[0]), true, false)
+    case 'trimend': return trim(value, chars(a[0]), false, true)
+    case 'tolower': case 'tolowerinvariant': return value.toLowerCase()
+    case 'toupper': case 'toupperinvariant': return value.toUpperCase()
+    case 'substring': {
+      const s = Number(a[0])
+      const l = a[1] === undefined ? undefined : Number(a[1])
+      return Number.isInteger(s) && s >= 0 && (l === undefined || (Number.isInteger(l) && l >= 0)) ? value.substr(s, l) : null
+    }
+    case 'tostring': return a.length ? null : value
+    default: return null
+  }
+}
+
+// Item metadata every item has; of these only Identity (the Include) can be worked out from the repo.
+const WELL_KNOWN_METADATA = /^(fullpath|rootdir|filename|extension|relativedir|directory|recursivedir|modifiedtime|createdtime|accessedtime|definingproject\w*)$/
 
 /**
  * Expands $(Property) references from every definition at once: a union of values, conditions ignored,
  * so when MSBuild could pick one of several values, every one of them is checked. Memoized per
  * property, with at most MAX_CANDIDATES values per property and per expanded string, so 8^6 combinations
- * cost no more than 32 (review finding M5). Anything MSBuild has to evaluate (a property function,
- * @(items), %(metadata), a property defined nowhere here) makes the result `incomplete`, and the values
- * that could be worked out are still returned: an undefined property is empty in MSBuild, so
- * "1.0.1$(Suffix)" is checked as 1.0.1 and reported as incomplete, never dropped (review finding H1).
+ * cost no more than 32 (review finding M5). Pure property functions (Path.Combine, String.Concat,
+ * GetPathOfFileAbove, ...: callStatic), @(Items) and %(Item.Metadata) are worked out from the repo's own
+ * definitions (round 2, C3, M1). Anything else MSBuild has to evaluate (another property function, an
+ * item transform, a property defined nowhere here) makes the result `incomplete`, and the values that could
+ * be worked out are still returned: an undefined property is empty in MSBuild, so "1.0.1$(Suffix)" is
+ * checked as 1.0.1 and reported as incomplete, never dropped (review finding H1).
  */
 class Expander {
-  /** @param {Map<string, {text: string|null, file: string}[]>} defs  @param {'repo'|'package'} kind */
-  constructor(defs, kind) {
+  /**
+   * @param {Map<string, {text: string|null, file: string}[]>} defs  @param {'repo'|'package'} kind
+   * @param {{items?: Map<string, {include: string, meta: Map<string, string[]>, file: string}[]>,
+   *   fileAbove?: (name: string, start: string) => {values: string[], incomplete: boolean}|null,
+   *   solutionDirs?: string[], isProject?: (file: string) => boolean}} [ctx]
+   */
+  constructor(defs, kind, ctx = {}) {
     this.defs = defs
     this.kind = kind
+    this.ctx = ctx
     this.memo = new Map()
     this.stack = new Set()
+    this.depth = 0
   }
 
   ref(name, file, self) {
-    const r = reserved(name, file, this.kind)
+    const r = reserved(name, file, this.kind, this.ctx.isProject?.(file) ?? false)
     if (r !== undefined) return { values: [r], incomplete: false }
     if (self && name === self.name) return { values: self.values, incomplete: false }
     return this.property(name)
@@ -241,13 +433,15 @@ class Expander {
     const defs = this.defs.get(name) ?? []
     let base = WELL_KNOWN.get(name)
     if (base === undefined && this.kind === 'repo' && /^pkg[a-z0-9_]+$/.test(name)) base = `${PKGVAR}${name.slice(3)}`
+    // $(SolutionDir): the folder of each solution in the repo, or the repo root (round 2, C3).
+    if (base === undefined && this.kind === 'repo' && name === 'solutiondir') base = unique([`${ROOT}/`, ...(this.ctx.solutionDirs ?? []).map(d => `${ROOT}/${d ? `${d}/` : ''}`)])
     if (!defs.length && base === undefined) {
       const r = { values: [''], incomplete: true }
       this.memo.set(name, r)
       return r
     }
     this.stack.add(name)
-    const acc = base === undefined ? [] : [base]
+    const acc = base === undefined ? [] : Array.isArray(base) ? base.slice() : [base]
     let incomplete = false
     for (const d of defs) {
       if (d.text === null) { incomplete = true; continue }
@@ -266,39 +460,175 @@ class Expander {
     return r
   }
 
+  /** Every combination of the candidate lists, capped at MAX_CANDIDATES (then incomplete). */
+  static product(lists) {
+    let acc = [[]]
+    let capped = false
+    for (const l of lists) {
+      const next = []
+      for (const a of acc) {
+        for (const v of l) {
+          if (next.length >= MAX_CANDIDATES) { capped = true; break }
+          next.push([...a, v])
+        }
+      }
+      acc = next
+    }
+    return { combos: acc, capped }
+  }
+
+  /** One argument of a property function: a quoted string (properties inside are expanded), or an expression. */
+  arg(raw, file, self) {
+    const s = raw.trim()
+    if (s.length >= 2 && /^['"`]/.test(s) && s.at(-1) === s[0]) return this.expand(s.slice(1, -1), file, self)
+    if (s.includes('$(') || s.includes('@(') || s.includes('%(')) return this.expand(s, file, self)
+    return { values: [s], incomplete: false }
+  }
+
+  /** Apply `fn` to every combination of the arguments' values. */
+  apply(argTexts, file, self, fn) {
+    const parsed = argTexts.map(a => this.arg(a, file, self))
+    let incomplete = parsed.some(p => p.incomplete)
+    const { combos, capped } = Expander.product(parsed.map(p => p.values))
+    if (capped) incomplete = true
+    const out = []
+    for (const c of combos) {
+      const r = fn(c)
+      if (r === null) return { values: [''], incomplete: true }
+      const vals = Array.isArray(r) ? r : typeof r === 'string' ? [r] : r.values
+      if (!Array.isArray(r) && typeof r !== 'string' && r.incomplete) incomplete = true
+      for (const v of vals) { if (out.length >= MAX_CANDIDATES) { incomplete = true; break } out.push(v) }
+    }
+    return { values: unique(out).slice(0, MAX_CANDIDATES), incomplete }
+  }
+
+  /** The inside of $( ... ) that isn't a plain property name: [Type]::Method(...) or Name.Method(...), then .Method(...)... */
+  func(inner, file, self) {
+    if (this.depth >= MAX_FUNCTION_DEPTH) return { values: [''], incomplete: true }
+    this.depth++
+    try {
+      const s = inner.trim()
+      let pos = 0
+      let cur
+      const callArgs = () => {
+        if (s[pos] !== '(') return []
+        const e = closeParen(s, pos)
+        if (e === -1) return null
+        const list = splitArgs(s.slice(pos + 1, e))
+        pos = e + 1
+        return list
+      }
+      if (s[0] === '[') {
+        const m = /^\[\s*([A-Za-z_][\w.]*)\s*\]\s*::\s*([A-Za-z_]\w*)\s*/.exec(s)
+        if (!m) return { values: [''], incomplete: true }
+        pos = m[0].length
+        const args = callArgs()
+        if (args === null) return { values: [''], incomplete: true }
+        cur = this.apply(args, file, self, a => callStatic(m[1], m[2], a, this.ctx, file))
+      } else {
+        const m = /^([A-Za-z_][\w-]*)\s*/.exec(s)
+        if (!m || s[m[0].length] !== '.') return { values: [''], incomplete: true }
+        cur = this.ref(m[1].toLowerCase(), file, self)
+        pos = m[0].length
+      }
+      while (pos < s.length) {
+        const m = /^\s*\.\s*([A-Za-z_]\w*)\s*/.exec(s.slice(pos))
+        if (!m) return { values: [''], incomplete: true }
+        pos += m[0].length
+        const args = callArgs()
+        if (args === null) return { values: [''], incomplete: true }
+        const base = cur
+        const r = this.apply(args, file, self, a => {
+          const out = []
+          for (const v of base.values) { const x = callMethod(v, m[1], a); if (x === null) return null; out.push(x) }
+          return out
+        })
+        cur = { values: r.values, incomplete: r.incomplete || base.incomplete }
+      }
+      return cur
+    } finally { this.depth-- }
+  }
+
+  /** @(Type) or @(Type, 'separator'): the Includes of every item of that type, joined (one value). */
+  items(inner, file, self) {
+    const m = /^\s*([A-Za-z_][\w.-]*)\s*(?:,\s*(['"])(.*?)\2\s*)?$/s.exec(inner)
+    const list = m ? this.ctx.items?.get(m[1].toLowerCase()) : undefined
+    // An item that includes itself (Include="@(Cmd)"), or a chain too deep, is not followed.
+    if (!m || !list || !list.length || this.depth >= MAX_FUNCTION_DEPTH) return { values: [''], incomplete: true }
+    this.depth++
+    try {
+      const parts = list.map(it => this.expand(it.include, it.file, self))
+      const { combos, capped } = Expander.product(parts.map(p => p.values))
+      return { values: unique(combos.map(c => c.join(m[3] ?? ';'))), incomplete: capped || parts.some(p => p.incomplete) }
+    } finally { this.depth-- }
+  }
+
+  /** %(Type.Meta) or %(Meta): each item's value of that metadata (a task runs once per value). */
+  metadata(inner, file, self) {
+    const m = /^\s*(?:([A-Za-z_][\w.-]*?)\s*\.\s*)?([A-Za-z_][\w-]*)\s*$/.exec(inner)
+    if (!m) return { values: [''], incomplete: true }
+    const meta = m[2].toLowerCase()
+    if (WELL_KNOWN_METADATA.test(meta) || this.depth >= MAX_FUNCTION_DEPTH) return { values: [''], incomplete: true }
+    const types = m[1] ? [m[1].toLowerCase()] : [...(this.ctx.items?.keys() ?? [])]
+    const out = []
+    let incomplete = false
+    let any = false
+    this.depth++
+    try {
+      for (const ty of types) {
+        for (const it of this.ctx.items?.get(ty) ?? []) {
+          const raws = meta === 'identity' ? [it.include] : it.meta.get(meta) ?? []
+          for (const raw of raws) {
+            any = true
+            const r = this.expand(raw, it.file, self)
+            if (r.incomplete) incomplete = true
+            for (const v of r.values) { if (out.length >= MAX_CANDIDATES) { incomplete = true; break } out.push(v) }
+          }
+        }
+      }
+    } finally { this.depth-- }
+    return any ? { values: unique(out), incomplete } : { values: [''], incomplete: true }
+  }
+
   /** @returns {{values: string[], incomplete: boolean}} */
   expand(text, file, self = null) {
     const t = String(text ?? '')
     const segs = []
     let incomplete = false
     let i = 0
+    // The next "$(", "@(" or "%(": each kind's position is cached and searched again only once passed, so
+    // a long value is still read in one pass.
+    const at = { $: -2, '@': -2, '%': -2 }
+    const nextRef = from => {
+      let best = -1
+      for (const c of ['$', '@', '%']) {
+        if (at[c] !== -1 && at[c] < from) at[c] = t.indexOf(`${c}(`, from)
+        if (at[c] !== -1 && (best === -1 || at[c] < best)) best = at[c]
+      }
+      return best
+    }
     for (;;) {
-      const d = t.indexOf('$(', i)
-      const lit = t.slice(i, d === -1 ? t.length : d)
-      if (/[@%]\(/.test(lit)) incomplete = true
-      segs.push([lit])
+      const d = nextRef(i)
+      segs.push([t.slice(i, d === -1 ? t.length : d)])
       if (d === -1) break
-      const m = /^\$\(\s*([A-Za-z_][A-Za-z0-9_-]{0,200})\s*\)/.exec(t.slice(d, d + 210))
-      if (m) {
-        const r = this.ref(m[1].toLowerCase(), file, self)
-        if (r.incomplete) incomplete = true
-        segs.push(r.values)
-        i = d + m[0].length
-        continue
+      const kind = t[d]
+      if (kind === '$') {
+        const m = /^\$\(\s*([A-Za-z_][A-Za-z0-9_-]{0,200})\s*\)/.exec(t.slice(d, d + 210))
+        if (m) {
+          const r = this.ref(m[1].toLowerCase(), file, self)
+          if (r.incomplete) incomplete = true
+          segs.push(r.values)
+          i = d + m[0].length
+          continue
+        }
       }
-      // A property function ($([System.IO.Path]::Combine(...)), $(Name.Replace(...))) or a registry
-      // lookup: only MSBuild can evaluate it. Skip to its closing parenthesis.
-      incomplete = true
-      let depth = 0
-      let q = null
-      let j = d + 1
-      for (; j < t.length; j++) {
-        const c = t[j]
-        if (q) { if (c === q) q = null } else if (c === '\'' || c === '"' || c === '`') q = c
-        else if (c === '(') depth++
-        else if (c === ')' && --depth === 0) break
-      }
-      segs.push([''])
+      const j = closeParen(t, d + 1)
+      if (j === -1) { incomplete = true; segs.push(['']); break }
+      const inner = t.slice(d + 2, j)
+      const r = kind === '$' ? (/^\s*Registry:/i.test(inner) ? { values: [''], incomplete: true } : this.func(inner, file, self))
+        : kind === '@' ? this.items(inner, file, self) : this.metadata(inner, file, self)
+      if (r.incomplete) incomplete = true
+      segs.push(r.values)
       i = j + 1
       if (i >= t.length) break
     }
@@ -316,16 +646,32 @@ class Expander {
     }
     return { values: acc, incomplete }
   }
+
+  /**
+   * The simple $(Name) references in `text` that nothing defines: in MSBuild those are environment
+   * variables (GITHUB_TOKEN, NUGET_API_KEY), which a feed URL can carry off (round 2, M2).
+   */
+  undefinedNames(text, file) {
+    const out = []
+    for (const m of String(text).matchAll(/\$\(\s*([A-Za-z_][A-Za-z0-9_-]{0,200})\s*\)/g)) {
+      const n = m[1].toLowerCase()
+      if (reserved(n, file, this.kind, false) !== undefined || WELL_KNOWN.has(n) || this.defs.has(n) || n === 'solutiondir' || (this.kind === 'repo' && /^pkg[a-z0-9_]+$/.test(n))) continue
+      out.push(m[1])
+    }
+    return out
+  }
 }
 
 /** A literal "expander" for files NuGet reads without MSBuild (packages.config, global.json). */
 const LITERAL = { expand: t => ({ values: [String(t ?? '')], incomplete: false }) }
 
-/** Test and review helper: expand `value` with definitions given as {name: [values]}. */
-export function expandProperties(value, defsByName) {
+/** Test and review helper: expand `value` with definitions given as {name: [values]}, and items as {type: [include]}. */
+export function expandProperties(value, defsByName, itemsByType = {}) {
   const defs = new Map()
   for (const [k, vs] of Object.entries(defsByName)) defs.set(k.toLowerCase(), vs.map(text => ({ text, file: 'x.props' })))
-  return new Expander(defs, 'repo').expand(value, 'x.props')
+  const items = new Map()
+  for (const [k, vs] of Object.entries(itemsByType)) items.set(k.toLowerCase(), vs.map(include => ({ include, meta: new Map(), file: 'x.props' })))
+  return new Expander(defs, 'repo', { items }).expand(value, 'x.props')
 }
 
 // --- NuGet versions and ranges ---------------------------------------------------------------------
@@ -420,18 +766,19 @@ const directGuess = r => (r.kind === 'range' && r.min && r.minInc ? r.min : null
 
 // --- MSBuild files as data -------------------------------------------------------------------------
 
-/** Parse one MSBuild file and index the elements the checks look at. */
+/** Parse one MSBuild file the way MSBuild reads it (../xml.js decodeMsbuild), and index the elements the checks look at. */
 function makeDoc(rel, key, bytes) {
-  const d = decodeXml(bytes)
-  const p = parseXml(d.text)
-  const doc = { rel, key, text: d.text, root: p.root, error: d.error || p.error, flat: p.root ? flatText(p.root) : '' }
-  const ix = { props: [], items: [], tasks: [], usingTasks: [], targets: [], imports: [], sdks: [], projects: [], importish: [] }
+  const d = decodeMsbuild(bytes)
+  const p = parseXml(d.text, { msbuild: true })
+  const doc = { rel, key, text: d.text, root: p.root, error: p.error, flat: p.root ? flatText(p.root) : '' }
+  const ix = { props: [], items: [], itemDefs: [], tasks: [], usingTasks: [], targets: [], imports: [], sdks: [], projects: [], importish: [] }
   for (const el of descendants(p.root)) {
     const parent = el.parent?.local
     if (parent === 'propertygroup') {
       ix.props.push(el)
       if (IMPORT_PROPERTY.test(el.local)) ix.importish.push(el)
     } else if (parent === 'itemgroup') ix.items.push(el)
+    else if (parent === 'itemdefinitiongroup') ix.itemDefs.push(el)
     else if (parent === 'target') {
       if (!TARGET_CHILDREN.has(el.local)) {
         ix.tasks.push(el)
@@ -448,27 +795,128 @@ function makeDoc(rel, key, bytes) {
   return doc
 }
 
-/** Property definitions from every file of a world, name lowercased -> definitions in file order. */
-function collectDefs(world) {
-  const defs = new Map()
-  const add = (k, d) => { if (!defs.has(k)) defs.set(k, []); defs.get(k).push(d) }
-  for (const doc of world.docs) {
-    // A property whose value has child elements is MSBuild's inner XML; that is not worked out here.
-    for (const el of doc.ix.props) add(el.local, { text: el.children.length ? null : el.text, file: doc.rel })
-  }
-  return defs
+/** Does a file reached only through a property's value look like an MSBuild file? (Anything else, MSBuild can't import.) */
+const looksLikeProject = doc => doc.root?.local === 'project' || (Boolean(doc.error) && /<\s*Project[\s>/]/.test(doc.text.slice(0, 4096)))
+
+/** An item's metadata: its attributes (other than the item operations) and its child elements. */
+const ITEM_OPERATIONS = new Set(['include', 'exclude', 'remove', 'update', 'condition', 'keepmetadata', 'removemetadata', 'keepduplicates', 'matchonmetadata', 'matchonmetadataoptions', 'label'])
+function itemMeta(el) {
+  const meta = new Map()
+  const add = (k, v) => { if (!meta.has(k)) meta.set(k, []); meta.get(k).push(v) }
+  for (const [k, vs] of el.attrs) if (!ITEM_OPERATIONS.has(k)) for (const v of vs) add(k, v)
+  for (const c of el.children) if (!c.children.length) add(c.local, c.text)
+  return meta
 }
 
-/** Every path an <Import>, an import-path property (CustomAfterMicrosoftCommonTargets, ...) or an <MSBuild> task names. */
-function* importRefs(doc, ex) {
+/** Add a document's property definitions and items to its world. */
+function indexDoc(world, doc) {
+  const add = (map, k, d) => { if (!map.has(k)) map.set(k, []); map.get(k).push(d) }
+  // A property whose value has child elements is MSBuild's inner XML; that is not worked out here.
+  for (const el of doc.ix.props) add(world.defs, el.local, { text: el.children.length ? null : el.text, file: doc.rel })
+  for (const el of doc.ix.items) for (const include of attrAll(el, 'include')) add(world.items, el.local, { include, meta: itemMeta(el), file: doc.rel })
+}
+
+/**
+ * A world: the repo, or one package. find(rel) -> keys (a path, or a wildcard), read(key) -> {rel, buf}|{error},
+ * readText(key), filesUnder(rel) -> keys, projectDirs() -> the folders of its projects.
+ */
+function makeWorld(opts) {
+  const world = {
+    docs: [], loaded: new Map(), defs: new Map(), items: new Map(), full: false, solutionDirs: [],
+    isProject: () => false, projectDirs: () => [], filesUnder: () => [], id: null, version: null, ...opts,
+  }
+  world.newExpander = () => new Expander(world.defs, world.kind, {
+    items: world.items, solutionDirs: world.solutionDirs, isProject: world.isProject, fileAbove: (name, start) => fileAbove(world, name, start),
+  })
+  return world
+}
+
+/**
+ * Every place a path written in a world's file can lead. In the repo, $(MSBuildProjectDirectory) in a file
+ * every project imports is each project's folder. In a package, ../<version>/... and ../../<id>/<version>/...
+ * reach other packages in NuGet's package folder (round 2, C2).
+ */
+function resolveAll(world, value, fromRel) {
+  const r = resolvePath(value, fromRel)
+  if (!r) return []
+  if (r.projdirs !== undefined) {
+    const dirs = world.projectDirs()
+    if (!dirs.length) return [{ project: true }]
+    const out = []
+    for (const d of dirs) { const x = resolvePath(`${ROOT}/${d}${r.projdirs.startsWith('/') ? '' : '/'}${r.projdirs}`, fromRel); if (x) out.push(x) }
+    return out
+  }
+  if (r.outside && r.up && world.kind === 'package' && world.id) {
+    const segs = r.rest.split('/').filter(Boolean)
+    const same = (id, v) => id.toLowerCase() === world.id.toLowerCase() && (parseVersion(v)?.norm ?? String(v).toLowerCase()) === world.version
+    if (r.up === 1 && segs.length >= 2) return [same(world.id, segs[0]) ? { rel: segs.slice(1).join('/') } : { pkg: { id: world.id, version: segs[0], rest: segs.slice(1).join('/') } }]
+    if (r.up === 2 && segs.length >= 3) return [same(segs[0], segs[1]) ? { rel: segs.slice(2).join('/') } : { pkg: { id: segs[0], version: segs[1], rest: segs.slice(2).join('/') } }]
+  }
+  return [r]
+}
+
+/** $([MSBuild]::GetPathOfFileAbove(name, start)) from the files the world has. */
+function fileAbove(world, name, start) {
+  if (!name || /[\\/*?]/.test(name)) return null
+  const out = []
+  let incomplete = false
+  for (const r of resolveAll(world, `${start}/.`, '')) {
+    if (r.rel === undefined) {
+      // A search that starts outside the repo looks only at the user's own folders; outside a package, at
+      // other packages, which git-bouncer can't see from here.
+      if (world.kind === 'package' || !(r.outside || r.user || r.sdk)) incomplete = true
+      out.push('')
+      continue
+    }
+    let dir = r.rel
+    let found = null
+    for (;;) {
+      const cand = dir ? `${dir}/${name}` : name
+      if (world.find(cand).length) { found = cand; break }
+      if (!dir) break
+      dir = dirOf(dir)
+    }
+    if (found) out.push(`${ROOT}/${found}`)
+    else { if (world.kind === 'package') incomplete = true; out.push('') }
+  }
+  return { values: unique(out.length ? out : ['']), incomplete }
+}
+
+/**
+ * Every path an <Import>, an import-path property (CustomAfterMicrosoftCommonTargets, ...), an <MSBuild>
+ * task or a ProjectReference names, each resolved. A reference whose value can't be worked out at all
+ * comes back once with res null, so it is never silently dropped (round 2, C3).
+ */
+function* importRefs(world, doc, ex) {
+  const refs = []
   for (const el of doc.ix.importish) {
     const raws = el.local === 'import' && el.parent?.local !== 'propertygroup' ? attrAll(el, 'project') : el.parent?.local === 'target' ? attrAll(el, 'projects') : [el.text]
-    for (const raw of raws) {
-      const r = ex.expand(raw, doc.rel)
-      for (const v of r.values) {
-        for (const part of v.split(';')) {
-          const p = part.trim()
-          if (p) yield { el, raw, res: resolvePath(p, doc.rel), incomplete: r.incomplete }
+    const kind = el.local === 'import' && el.parent?.local !== 'propertygroup' ? 'import' : el.parent?.local === 'target' ? 'msbuild' : 'property'
+    for (const raw of raws) refs.push([el, raw, kind])
+  }
+  if (world.kind === 'repo') for (const el of doc.ix.items) if (el.local === 'projectreference') for (const raw of attrAll(el, 'include')) refs.push([el, raw, 'project'])
+  for (const [el, raw, kind] of refs) {
+    const r = ex.expand(raw, doc.rel)
+    const parts = unique(r.values.flatMap(v => v.split(';')).map(p => p.trim()).filter(Boolean))
+    if (!parts.length) { if (r.incomplete) yield { el, raw, kind, res: null, incomplete: true }; continue }
+    for (const p of parts) for (const res of resolveAll(world, p, doc.rel)) yield { el, raw, kind, res, incomplete: r.incomplete }
+  }
+}
+
+/** Files named by any property's value (MSBuild may import them under any property name: round 2, H2). */
+function* valueRefs(world, doc, ex) {
+  for (const el of doc.ix.props) {
+    if (el.children.length || !el.text.trim() || IMPORT_PROPERTY.test(el.local)) continue
+    const machinery = MACHINERY_FOLDER.test(el.local)
+    for (const v of ex.expand(el.text, doc.rel).values) {
+      for (const part of v.split(';')) {
+        const p = part.trim()
+        if (!p || p.length > 4096) continue
+        for (const res of resolveAll(world, p, doc.rel)) {
+          if (res.rel === undefined) continue
+          for (const key of world.find(res.rel)) yield key
+          // A replaced extensions or compiler-targets folder: everything MSBuild imports from it is read.
+          if (machinery) for (const key of world.filesUnder(res.rel)) yield key
         }
       }
     }
@@ -488,60 +936,88 @@ function wildMatch(p, s) {
   return i === p.length
 }
 
-/** A wildcard Import (Project="$(MSBuildThisFileDirectory)*.targets"), as a matcher on folded paths. */
+/**
+ * A wildcard Import (Project="$(MSBuildThisFileDirectory)**\*.targets"), as a matcher on folded paths. Any
+ * number of "**" segments, matched segment by segment (O(pattern x path)), never refused (round 2, C3).
+ */
 function globMatcher(rel) {
   const pat = foldPath(rel).split('/')
-  if (pat.filter(s => s === '**').length > 2) return null
-  const match = (pi, segs, si) => {
-    if (pi === pat.length) return si === segs.length
-    if (pat[pi] === '**') { for (let k = si; k <= segs.length; k++) if (match(pi + 1, segs, k)) return true; return false }
-    return si < segs.length && wildMatch(pat[pi], segs[si]) && match(pi + 1, segs, si + 1)
+  return f => {
+    const segs = f.split('/')
+    let cur = new Array(segs.length + 1).fill(false)
+    cur[0] = true
+    for (const p of pat) {
+      const next = new Array(segs.length + 1).fill(false)
+      if (p === '**') { let any = false; for (let j = 0; j <= segs.length; j++) { any = any || cur[j]; next[j] = any } } else {
+        for (let j = 0; j < segs.length; j++) if (cur[j] && wildMatch(p, segs[j])) next[j + 1] = true
+      }
+      cur = next
+    }
+    return cur[segs.length]
   }
-  return f => match(0, f.split('/'), 0)
 }
 
 /**
- * Read a world's files, following imports until nothing new turns up. A "world" is the repo, or one
- * package: {kind, docs, loaded, gaps, maxDocs, find(rel) -> keys, read(key) -> {rel, buf}|{error}, readText(key)}.
+ * Read a world's files, following imports, project references and file-valued properties until nothing
+ * new turns up. Each round reads the files the previous one found; when nothing is new, every file is
+ * looked at again with all definitions known (a property defined late can change an earlier import), up
+ * to MAX_IMPORT_PASSES times. Chains of any length are followed; only the document cap (a gap) stops it
+ * (round 2, H5).
  */
 function loadWorld(world, entries) {
-  let pending = entries
-  let ex = null
-  let full = false
-  for (let round = 0; round < 12; round++) {
-    for (const key of pending) {
-      if (world.loaded.has(key)) continue
-      if (world.docs.length >= world.maxDocs) {
-        if (!full) world.gaps.push(`more than ${world.maxDocs} MSBuild files import each other; only the first ${world.maxDocs} were read`)
-        full = true
-        break
-      }
-      world.loaded.add(key)
-      const r = world.read(key)
-      if (r.error) { world.gaps.push(`${key} could not be read (${r.error})`); continue }
-      const doc = makeDoc(r.rel, key, r.buf)
-      if (doc.error) world.gaps.push(`${r.rel} is not valid XML (${doc.error}), so it was only partly checked`)
-      world.docs.push(doc)
+  const status = key => world.loaded.get(key)
+  /** @param {'import'|'value'} how  value: reached only through a property's value, read only if it looks like MSBuild. */
+  const load = (key, how) => {
+    const st = status(key)
+    if (st === 'doc' || st === 'error' || (st === 'dropped' && how === 'value')) return null
+    if (world.docs.length >= world.maxDocs) {
+      if (!world.full) world.gaps.push(`more than ${world.maxDocs} MSBuild files import each other; only the first ${world.maxDocs} were read`)
+      world.full = true
+      return null
     }
-    ex = new Expander(collectDefs(world), world.kind)
-    pending = []
-    if (full) break
-    for (const doc of world.docs) {
-      for (const t of importRefs(doc, ex)) {
+    const r = world.read(key)
+    if (r.error) { world.loaded.set(key, 'error'); world.gaps.push(`${key} could not be read (${r.error})`); return null }
+    const doc = makeDoc(r.rel, key, r.buf)
+    if (how === 'value' && !looksLikeProject(doc)) { world.loaded.set(key, 'dropped'); return null }
+    world.loaded.set(key, 'doc')
+    if (doc.error) world.gaps.push(`${r.rel} is not valid XML (${doc.error}), so it was only partly checked`)
+    world.docs.push(doc)
+    indexDoc(world, doc)
+    return doc
+  }
+  const wanted = (docs, ex) => {
+    const out = new Map()
+    for (const doc of docs) {
+      for (const t of importRefs(world, doc, ex)) {
         if (t.res?.rel === undefined) continue
-        for (const key of world.find(t.res.rel)) if (!world.loaded.has(key)) pending.push(key)
+        for (const key of world.find(t.res.rel)) { const st = status(key); if (st !== 'doc' && st !== 'error') out.set(key, 'import') }
       }
+      for (const key of valueRefs(world, doc, ex)) if (status(key) === undefined && !out.has(key)) out.set(key, 'value')
     }
-    pending = unique(pending)
-    if (!pending.length) break
+    return [...out]
+  }
+  let pending = unique(entries).map(k => [k, 'import'])
+  let passes = 0
+  let ex = world.newExpander()
+  for (;;) {
+    const fresh = []
+    for (const [key, how] of pending) { const d = load(key, how); if (d) fresh.push(d) }
+    ex = world.newExpander()
+    if (world.full) break
+    pending = wanted(fresh, ex)
+    if (!pending.length) {
+      pending = wanted(world.docs, ex)
+      if (!pending.length) break
+      if (++passes > MAX_IMPORT_PASSES) { world.gaps.push('the build files keep importing more files as their properties are worked out; not all of them were read'); break }
+    }
   }
   return ex
 }
 
-/** One build step: what runs, where, and how worrying it is. */
+/** One build step: what runs, where, and how worrying it is. `unresolved`: what it runs or writes couldn't be worked out. */
 function step(kind, doc, el, evidence, flags) {
   return { kind, doc, file: doc.rel, el, target: el?.parent?.local === 'target' ? el.parent : null, evidence: String(evidence).slice(0, 200),
-    dangerous: false, binary: false, code: false, exe: false, ...flags }
+    dangerous: false, binary: false, code: false, exe: false, unresolved: false, ...flags }
 }
 
 /** An Exec command or a build event: expanded, then checked for downloads, LOLBins and the programs it runs. */
@@ -551,9 +1027,26 @@ function commandStep(kind, doc, el, raw, ex) {
   return step(kind, doc, el, kind === 'event' ? `<${el.name}>${raw.trim().slice(0, 160)}` : `<${el.name} Command="${raw.slice(0, 160)}"`, {
     dangerous: all.some(c => downloads(c) || MSBUILD_LOLBIN.test(c)),
     // A program or script, a file next to the build file, or a command that can't be worked out.
-    binary: r.incomplete || all.some(c => BINARY_REF.test(c) || c.includes(ROOT)),
+    binary: r.incomplete || all.some(c => BINARY_REF.test(c) || c.includes(ROOT) || c.includes(PROJDIRS)),
     exe: all.some(c => EXE_REF.test(c)),
+    unresolved: r.incomplete,
   })
+}
+
+/** Is a file written here run (or read as configuration) by a later build, an IDE or the shell? */
+function sensitiveWrite(world, value, fromRel) {
+  if (SENSITIVE_DEST.test(value)) return true
+  // In the repo, a .props/.targets/.rsp file at the root or next to a solution: where Directory.Build.* and
+  // friends live, and what later builds of the whole repo pick up. In a package, its own build folders,
+  // which NuGet imports into every build that uses it.
+  for (const r of resolveAll(world, value, fromRel)) {
+    if (r.rel === undefined) continue
+    if (world.kind === 'package') { if (BUILD_FOLDERS.has(foldPath(r.rel).split('/')[0])) return true; continue }
+    if (!/\.(props|targets|rsp)$/i.test(r.rel)) continue
+    const d = dirOf(r.rel)
+    if (d === '' || world.solutionDirs.includes(d)) return true
+  }
+  return false
 }
 
 function taskSteps(world, doc, el, ex, out) {
@@ -563,22 +1056,31 @@ function taskSteps(world, doc, el, ex, out) {
     // In a package, a download during the build is the campaign's first stage; in the repo it is MSBUILD-DOWNLOAD.
     out.steps.push(step('download', doc, el, `<DownloadFile SourceUrl="${attr(el, 'sourceurl') ?? ''}"`, { dangerous: world.kind === 'package' }))
   }
-  if (WRITE_TASKS.has(t)) {
-    for (const d of ['file', 'destinationfiles', 'destinationfolder'].flatMap(a => attrAll(el, a))) {
+  const dests = WRITE_DESTINATIONS.get(t)
+  if (dests) {
+    let unresolved = null
+    let hit = null
+    for (const d of dests.flatMap(a => attrAll(el, a))) {
       const r = ex.expand(d, doc.rel)
-      if ([d, ...r.values.map(unescapeMsbuild)].some(c => SENSITIVE_DEST.test(c))) {
-        out.steps.push(step('write', doc, el, `<${el.name} ${d.slice(0, 160)}`, { dangerous: true, code: true }))
-        break
-      }
+      if ([d, ...r.values.map(unescapeMsbuild)].some(c => sensitiveWrite(world, c, doc.rel))) { hit = d; break }
+      if (r.incomplete) unresolved ??= d
     }
+    if (hit !== null) out.steps.push(step('write', doc, el, `<${el.name} ${hit.slice(0, 160)}`, { dangerous: true, code: true }))
+    // Where it writes can't be worked out: it could be any of the places above (round 2, H8).
+    else if (unresolved !== null) out.steps.push(step('write', doc, el, `<${el.name} ${unresolved.slice(0, 160)}`, { code: true, unresolved: true }))
   }
   if (t === 'xsltransformation' && /^\s*true\s*$/i.test(attr(el, 'usetrustedsettings') ?? '')) {
     out.steps.push(step('xsl', doc, el, `<${el.name} UseTrustedSettings="true"`, { code: true })) // trusted XSLT runs the stylesheet's scripts
   }
   for (const a of ['toolpath', 'toolexe']) {
-    for (const v of attrAll(el, a)) if (v.trim()) out.steps.push(step('tool', doc, el, `<${el.name} ${a}="${v.slice(0, 160)}"`, { binary: true, exe: true, value: v }))
+    for (const v of attrAll(el, a)) if (v.trim()) out.steps.push(step('tool', doc, el, `<${el.name} ${a}="${v.slice(0, 160)}"`, { binary: true, exe: true, value: v, unresolved: ex.expand(v, doc.rel).incomplete }))
   }
 }
+
+/** C#'s \uXXXX and \UXXXXXXXX escapes and @verbatim identifiers, undone so the code reads as the compiler reads it (round 2, M1). */
+const unescapeCsharp = s => s.replace(/\\u([0-9A-Fa-f]{4})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
+  .replace(/\\U([0-9A-Fa-f]{8})/g, (_, h) => { const cp = Number.parseInt(h, 16); return cp <= 0x10ffff ? String.fromCodePoint(cp) : '' })
+  .replace(/@(?=[A-Za-z_])/g, '')
 
 function usingTaskStep(world, doc, el, ex, out) {
   const factory = attrAll(el, 'taskfactory').join(' ')
@@ -594,25 +1096,48 @@ function usingTaskStep(world, doc, el, ex, out) {
       for (const src of attrAll(c, 'source')) {
         let got = false
         for (const v of ex.expand(src, doc.rel).values) {
-          const res = resolvePath(v, doc.rel)
-          for (const key of res?.rel === undefined ? [] : world.find(res.rel)) {
-            const t = world.readText(key)
-            if (t !== null) { code += `\n${t}`; got = true }
+          for (const res of resolveAll(world, v, doc.rel)) {
+            for (const key of res.rel === undefined ? [] : world.find(res.rel)) {
+              const t = world.readText(key)
+              if (t !== null) { code += `\n${t}`; got = true }
+            }
           }
         }
         if (!got) unread = true
       }
     }
     if (unread) world.gaps.push(`${doc.rel}: an inline task's code is in a file git-bouncer could not read`)
-    out.steps.push(step('inline', doc, el, evidence, { code: true, dangerous: INLINE_DANGER.test(code) }))
+    out.steps.push(step('inline', doc, el, evidence, { code: true, dangerous: INLINE_DANGER.test(code) || INLINE_DANGER.test(unescapeCsharp(code)) }))
     return
   }
   if (!file && !name) return
   // Re-declaring one of MSBuild's own tasks from MSBuild's own folder runs nothing new. A DLL of the
   // same name shipped next to the build file does.
-  const shipped = file !== '' && ex.expand(file, doc.rel).values.some(v => !v.startsWith(SDKDIR))
+  const fx = file !== '' ? ex.expand(file, doc.rel) : { values: [], incomplete: false }
+  const shipped = fx.values.some(v => !v.startsWith(SDKDIR))
   if ((MSBUILD_TASK_ASSEMBLY.test(file) && !shipped) || (!file && /^Microsoft\.Build\.Tasks(\.|,|$)/i.test(name))) return
-  out.steps.push(step('task', doc, el, evidence, { code: true }))
+  // A task DLL the package ships (or the repo commits) is a program like any other (round 2, H9).
+  out.steps.push(step('task', doc, el, evidence, { code: true, binary: shipped, exe: shipped, value: file || undefined, unresolved: fx.incomplete }))
+}
+
+/** packages/<id>.<version>/<rest>: NuGet's packages.config folder ($(SolutionDir)packages), where restore puts each package (round 2, C3, M3). */
+export function packagesFolderPath(rel) {
+  const segs = rel.split('/')
+  for (let i = 0; i + 1 < segs.length; i++) {
+    if (foldPath(segs[i]) !== 'packages') continue
+    const idv = splitIdVersion(segs[i + 1])
+    if (idv) return { ...idv, folder: segs.slice(0, i + 2).join('/'), rest: segs.slice(i + 2).join('/') }
+  }
+  return null
+}
+/** "Acme.Helpers.1.0.0" -> {id: "Acme.Helpers", version: "1.0.0"}: the first split whose right side is a version. */
+function splitIdVersion(name) {
+  for (let k = name.indexOf('.'); k > 0; k = name.indexOf('.', k + 1)) {
+    const id = name.slice(0, k)
+    const v = parseVersion(name.slice(k + 1))
+    if (v && NUGET_ID.test(id)) return { id, version: v.norm }
+  }
+  return null
 }
 
 /**
@@ -625,10 +1150,11 @@ function analyzeWorld(world, ex) {
   for (const doc of world.docs) {
     for (const p of doc.ix.projects) for (const v of attrAll(p, 'initialtargets')) for (const s of v.split(';')) if (s.trim()) initial.add(s.trim().toLowerCase())
   }
+  const gap = msg => world.gaps.push(msg)
   for (const doc of world.docs) {
     const start = out.steps.length
     const ix = doc.ix
-    if (doc.error && /<\s*(Exec|UsingTask|DownloadFile|MSBuild|Import|WriteLinesToFile|XslTransformation)\b|(Pre|Post)BuildEvent|Tool(Path|Exe)\b/i.test(doc.text)) {
+    if (doc.error && /<\s*(Exec|UsingTask|DownloadFile|MSBuild|Import|WriteLinesToFile|XslTransformation|XmlPoke|Copy)\b|(Pre|Post)BuildEvent|Tool(Path|Exe)\b/i.test(doc.text)) {
       // Not valid XML, so MSBuild should refuse to load it; but if git-bouncer's reading is wrong, the
       // file could still run. Count it as a step that runs something, judged on its raw text.
       out.steps.push(step('unparsed', doc, null, `${doc.rel}: ${doc.error}`, {
@@ -637,28 +1163,52 @@ function analyzeWorld(world, ex) {
     for (const el of ix.props) {
       const v = el.text.trim()
       if (!v && !el.children.length) continue
-      if (BUILD_EVENTS.has(el.local)) out.steps.push(commandStep('event', doc, el, el.children.length ? innerText(el) : el.text, ex))
-      else if (TOOL_PROPERTY.test(el.local)) out.steps.push(step('tool', doc, el, `<${el.name}>${v.slice(0, 160)}`, { binary: true, exe: true, value: el.text }))
-      else if (RESTORE_PROPERTY.has(el.local)) out.restoreProps.push({ doc, el })
+      const value = el.children.length ? innerText(el) : el.text
+      if (BUILD_EVENTS.has(el.local)) out.steps.push(commandStep('event', doc, el, value, ex))
+      else if (TOOL_PROPERTY.test(el.local)) out.steps.push(step('tool', doc, el, `<${el.name}>${v.slice(0, 160)}`, { binary: true, exe: true, value: el.text, unresolved: ex.expand(el.text, doc.rel).incomplete }))
+      else if (TASK_ASSEMBLY_PROPERTY.test(el.local)) {
+        const r = ex.expand(el.text, doc.rel)
+        const shipped = r.values.some(x => x && !x.startsWith(SDKDIR))
+        out.steps.push(step('taskasm', doc, el, `<${el.name}>${v.slice(0, 160)}`, { code: true, binary: shipped, exe: shipped, value: el.text, unresolved: r.incomplete }))
+      } else if (RESTORE_PROPERTY.has(el.local)) out.restoreProps.push({ doc, el })
+      // Replacing MSBuild's own folders or targets files (round 2, H2): the files it points at are read
+      // (loadWorld), and the replacement itself is reported.
+      if (MACHINERY_PROPERTY.test(el.local) && el.parent?.parent?.local !== 'target') {
+        const r = ex.expand(value, doc.rel)
+        if (r.values.some(x => x.trim() && !x.startsWith(SDKDIR))) out.steps.push(step('override', doc, el, `<${el.name}>${v.slice(0, 160)}`, { code: true, value, unresolved: r.incomplete }))
+      }
     }
     for (const el of ix.items) if (el.local === 'analyzer') for (const inc of attrAll(el, 'include')) out.analyzers.push({ doc, el, include: inc })
     for (const el of ix.tasks) taskSteps(world, doc, el, ex, out)
     for (const el of ix.usingTasks) usingTaskStep(world, doc, el, ex, out)
-    for (const t of importRefs(doc, ex)) {
+    for (const t of importRefs(world, doc, ex)) {
       const r = t.res
-      if (!r) continue
-      const isTask = t.el.parent?.local === 'target'
-      if (r.remote) {
-        out.steps.push(step('remote-import', doc, t.el, `<${t.el.name} ${isTask ? 'Projects' : 'Project'}="${t.raw.slice(0, 160)}"`, { dangerous: true, binary: true, code: true }))
-      } else if (r.pkg || r.pkgVar) out.pkgImports.push({ doc, ...r })
-      else if (isTask) {
+      const shown = t.kind === 'property' ? `<${t.el.name}>${t.raw.trim().slice(0, 160)}` : `<${t.el.name} ${t.kind === 'msbuild' ? 'Projects' : t.kind === 'project' ? 'Include' : 'Project'}="${t.raw.slice(0, 160)}"`
+      const where = `${doc.rel}: ${shown}`
+      if (!r) { gap(`${where} names a file git-bouncer could not work out`); if (world.kind === 'package') out.steps.push(step('import', doc, t.el, shown, { code: true, unresolved: true })); continue }
+      if (r.remote) { out.steps.push(step('remote-import', doc, t.el, shown, { dangerous: true, binary: true, code: true })); continue }
+      if (r.pkg || r.pkgVar) { out.pkgImports.push({ doc, ...r }); continue }
+      if (r.sdk || r.user) continue // MSBuild's and the SDK's own files, or the user's
+      if (t.kind === 'msbuild') {
         // <MSBuild Projects="..."> runs another project's targets. Inside the world it was followed like
         // an import; the project itself, or the user's own project references, are ordinary.
-        const self = /\$\(\s*MSBuild(Project|ThisFile)(FullPath|File)\s*\)|@\(\s*_?\w*ProjectReference\w*\s*\)/i.test(t.raw) || r.outside
-        if (!self && (r.rel === undefined || !world.find(r.rel).length)) out.steps.push(step('msbuild', doc, t.el, `<MSBuild Projects="${t.raw.slice(0, 160)}"`, {}))
-      } else if (world.kind === 'package' && t.incomplete && r.rel !== undefined && !world.find(r.rel).length) {
-        out.steps.push(step('import', doc, t.el, `<Import Project="${t.raw.slice(0, 160)}"`, {})) // imports a file it names at run time
+        const self = /\$\(\s*MSBuild(Project|ThisFile)(FullPath|File)\s*\)|@\(\s*_?\w*ProjectReference\w*\s*\)/i.test(t.raw) || r.project || r.outside
+        if (!self && (r.rel === undefined || !world.find(r.rel).length)) out.steps.push(step('msbuild', doc, t.el, shown, { unresolved: t.incomplete }))
+        if (t.incomplete && !self) gap(`${where} runs a project git-bouncer could not work out`)
+        continue
       }
+      if (r.rel !== undefined && world.find(r.rel).length) { if (t.incomplete) gap(`${where} depends on something git-bouncer could not work out; only the files it could name were read`); continue }
+      if (r.rel !== undefined && world.kind === 'repo') {
+        // A file packages.config restore puts in the solution's packages folder: read from the package.
+        const pf = packagesFolderPath(r.rel)
+        if (pf) { out.pkgImports.push({ doc, pkg: { id: pf.id, version: pf.version, rest: pf.rest } }); continue }
+      }
+      if (r.rel !== undefined && !t.incomplete) continue // a file that isn't there: nothing is imported
+      if (r.rel === undefined && world.kind === 'repo' && r.outside && !t.incomplete) continue // outside the repo: the user's own files
+      // Built at run time from something git-bouncer can't see, from the build output, from the project that
+      // uses the package, or from outside the package: it could be anything (round 2, C2, C3).
+      gap(`${where} imports a file git-bouncer could not find or work out`)
+      if (world.kind === 'package' || r.build || r.project) out.steps.push(step('import', doc, t.el, shown, { code: true, unresolved: true }))
     }
     // The whole file's text, as 1.0's checks read it: a LOLBin anywhere, or a download next to a command.
     const own = out.steps.slice(start)
@@ -667,6 +1217,7 @@ function analyzeWorld(world, ex) {
       const fetches = downloads(doc.flat)
       for (const s of own) if (lol || (fetches && ['exec', 'event', 'download'].includes(s.kind))) s.dangerous = true
     }
+    for (const s of own) if (s.unresolved && s.kind !== 'import' && s.kind !== 'msbuild') gap(`${doc.rel}: ${s.evidence.slice(0, 100)} uses a command, path or task git-bouncer could not work out`)
     const names = []
     for (const t of ix.targets) {
       const name = attr(t, 'name') ?? ''
@@ -808,6 +1359,35 @@ function parseRsp(text) {
   return { props, loggers, includes }
 }
 
+/**
+ * The project paths a solution lists, whatever their extension: .sln Project(...) lines (solution
+ * folders excepted), .slnx <Project Path>, .slnf (a solution filter: a JSON list of paths relative to the
+ * solution it names). Visual Studio, Rider and `dotnet build` load every one (round 2, H1).
+ */
+function solutionProjects(rel, text, gaps) {
+  const ext = path.posix.extname(foldPath(rel))
+  const out = []
+  if (ext === '.sln') {
+    for (const m of text.matchAll(/^[ \t]*Project\(\s*"\{([0-9A-Fa-f-]{36})\}"\s*\)\s*=\s*"[^"\n]*"\s*,\s*"([^"\n]+)"/gm)) {
+      if (m[1].toLowerCase() !== SOLUTION_FOLDER_GUID) out.push(m[2])
+    }
+  } else if (ext === '.slnx') {
+    const p = parseXml(text, { msbuild: true })
+    if (p.error) gaps.push(`${rel} is not valid XML (${p.error}), so it was only partly checked`)
+    for (const el of descendants(p.root)) if (el.local === 'project') for (const v of attrAll(el, 'path')) out.push(v)
+  } else {
+    let g
+    try { g = parseJsonAll(text) } catch { gaps.push(`${rel} is not valid JSON`); return out }
+    for (const sol of members(g, 'solution')) {
+      // Paths in a filter are relative to the solution it filters.
+      const base = members(sol, 'path').find(v => typeof v === 'string') ?? ''
+      const dir = path.posix.dirname(base.replace(/\\/g, '/'))
+      for (const list of members(sol, 'projects')) for (const v of Array.isArray(list) ? list : []) if (typeof v === 'string') out.push(dir && dir !== '.' ? `${dir}/${v}` : v)
+    }
+  }
+  return out
+}
+
 // --- talking to nuget.org --------------------------------------------------------------------------
 
 /** https, on nuget.org or one of its subdomains, nothing else. Applied to every request and every redirect. */
@@ -882,7 +1462,7 @@ function repoFindings(world, a, findings) {
   const byDoc = new Map()
   for (const s of a.steps) { if (!byDoc.has(s.doc)) byDoc.set(s.doc, []); byDoc.get(s.doc).push(s) }
   const committed = (value, doc) => value !== undefined && world.ex.expand(value, doc.rel).values
-    .some(v => { const r = resolvePath(v, doc.rel); return r?.rel !== undefined && world.find(r.rel).length > 0 })
+    .some(v => resolveAll(world, v, doc.rel).some(r => r.rel !== undefined && world.find(r.rel).length > 0))
   for (const [doc, steps] of byDoc) {
     const rel = doc.rel
     const of = k => steps.filter(s => s.kind === k)
@@ -917,33 +1497,48 @@ function repoFindings(world, a, findings) {
         title: inRepo ? 'The build replaces a compiler or build tool with a program committed to the repo' : 'The build replaces a compiler or build tool with another program',
         detail: 'Properties and task parameters like CscToolPath, CscToolExe or ToolPath choose the program MSBuild runs instead of the C# compiler or another tool, on every build and in the IDE\'s design-time builds.' })
     }
+    const overrides = of('override')
+    if (overrides.length) {
+      findings.add({ id: 'MSBUILD-TOOL-OVERRIDE', severity: 'medium', file: rel, evidence: overrides[0].evidence,
+        title: 'The build replaces part of MSBuild\'s own build logic',
+        detail: 'Properties like MSBuildExtensionsPath, CSharpCoreTargetsPath, LanguageTargets or NuGetRestoreTargets point MSBuild at other files than its own for the steps every build runs (compiling, restoring, the ImportBefore/ImportAfter folders). git-bouncer read the files they point at; check why the repo needs this.' })
+    }
+    const taskAsm = of('taskasm')
+    if (taskAsm.length) {
+      const inRepo = taskAsm.some(s => committed(s.value, doc))
+      findings.add({ id: 'MSBUILD-TASK-ASSEMBLY', severity: inRepo ? 'high' : 'medium', file: rel, evidence: taskAsm[0].evidence,
+        title: inRepo ? 'The build loads custom build tasks from a DLL committed to the repo' : 'The build loads custom build tasks from a DLL named by a property',
+        detail: 'A property like this names the DLL a <UsingTask> loads into MSBuild. Its tasks are compiled code that runs on every build and in the IDE\'s design-time builds, and you can\'t read a DLL.' })
+    }
     for (const s of of('write')) {
-      findings.add({ id: 'MSBUILD-WRITE-PERSIST', severity: 'high', file: rel, evidence: s.evidence,
-        title: 'Build file writes a file that later builds or tools will run',
-        detail: 'This build step writes into a folder MSBuild imports automatically (ImportAfter, the user-wide MSBuild folder), a .props/.targets/.rsp file, a script, or a config file, so what it writes runs again later, in other projects too.' })
+      findings.add({ id: 'MSBUILD-WRITE-PERSIST', severity: s.unresolved ? 'medium' : 'high', file: rel, evidence: s.evidence,
+        title: s.unresolved ? 'Build file writes files to a place git-bouncer could not work out' : 'Build file writes a file that later builds or tools will run',
+        detail: s.unresolved
+          ? 'Where this build step writes is computed in a way git-bouncer can\'t follow without running MSBuild. It could be one of the places MSBuild, the IDE or the shell read later (ImportAfter, Directory.Build.*, NuGet.Config, a shell profile).'
+          : 'This build step writes into a folder MSBuild imports automatically (ImportAfter, the user-wide MSBuild folder), a Directory.Build.* or .user file, a response file, NuGet.Config, or git, editor or shell configuration, so what it writes runs again later, in other projects too.' })
     }
     for (const s of of('remote-import')) {
       findings.add({ id: 'MSBUILD-REMOTE-IMPORT', severity: 'high', file: rel, evidence: s.evidence,
         title: 'Build file imports MSBuild code from a network share or URL',
         detail: 'On Windows, MSBuild opens UNC and WebDAV paths (\\\\server\\share\\x.targets) like local files, so this build runs code from another machine that this check can\'t see. Opening the share can also send your Windows credentials (an NTLM hash) to that server.' })
     }
-    // Files content.js doesn't read as MSBuild (a .cfg or .tasks file pulled in by an Import) get MSBUILD-EXEC here.
+    // Files content.js doesn't read as MSBuild (a .cfg or .tasks file pulled in by an Import, a project a
+    // solution lists under any name) get MSBUILD-EXEC here.
     const run = steps.filter(s => ['exec', 'task', 'inline', 'unparsed', 'msbuild'].includes(s.kind))
+    const committedTasks = run.filter(s => s.kind === 'task' && s.binary && committed(s.value, doc))
     if (coversMsbuild(path.posix.basename(foldPath(rel)), doc.text)) {
       // content.js judged this file on its raw text. When decoding references (-&#101;nc) or expanding
       // properties ($(T) is a committed DLL) shows a download, a LOLBin or a program, say so (review M3).
       const execs = run.filter(s => s.kind === 'exec' && (s.dangerous || s.exe))
-      if (execs.length && msbuildExecSeverity(doc.text).severity !== 'high') {
-        findings.add({ id: 'MSBUILD-EXEC', severity: 'high', file: rel, evidence: execs[0].evidence,
-          title: 'Build file runs a program, a download or a LOLBin once its properties and escapes are worked out',
-          detail: 'Read as MSBuild reads it (character references decoded, $(Properties) expanded), this <Exec> downloads, uses encoded PowerShell or a LOLBin, or runs a DLL/EXE, on every `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })
+      if ((execs.length || committedTasks.length) && msbuildExecSeverity(doc.text).severity !== 'high') {
+        findings.add({ id: 'MSBUILD-EXEC', severity: 'high', file: rel, evidence: (execs[0] ?? committedTasks[0]).evidence,
+          title: execs.length ? 'Build file runs a program, a download or a LOLBin once its properties and escapes are worked out' : 'Build file loads custom build tasks from a DLL committed to the repo',
+          detail: 'Read as MSBuild reads it (character references decoded, $(Properties) expanded), this build file downloads, uses encoded PowerShell or a LOLBin, runs a DLL/EXE, or loads a task DLL committed to the repo, on every `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })
       }
-    } else {
-      if (run.length) {
-        findings.add({ id: 'MSBUILD-EXEC', severity: severe(run) ? 'high' : 'medium', file: rel, evidence: run[0].evidence,
-          title: 'A file imported into the build runs commands or loads custom tasks',
-          detail: 'This file doesn\'t look like a build file, but a project imports it (an <Import>, a property such as CustomAfterMicrosoftCommonTargets, or an <MSBuild> task), so MSBuild runs its targets on `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })
-      }
+    } else if (run.length) {
+      findings.add({ id: 'MSBUILD-EXEC', severity: severe(run) || committedTasks.length ? 'high' : 'medium', file: rel, evidence: run[0].evidence,
+        title: 'A file the build reads runs commands or loads custom tasks',
+        detail: 'This file doesn\'t look like a build file, but MSBuild reads it (an <Import>, a property such as CustomAfterMicrosoftCommonTargets, a solution or ProjectReference entry, or an <MSBuild> task), so it runs its targets on `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })
     }
   }
   for (const { doc, names } of a.restoreHooks) {
@@ -958,9 +1553,14 @@ function repoFindings(world, a, findings) {
       title: inRepo ? 'The project loads a DLL committed to the repo into the compiler and the IDE' : 'The project loads an analyzer DLL into the compiler and the IDE',
       detail: 'Analyzers are compiled code that the C# compiler runs on every build, and that Visual Studio, Rider and C# Dev Kit run as soon as the project is opened. A DLL committed to the repo can do anything, and you can\'t read it.' })
   }
+  // A ProjectReference that is a source generator or analyzer: OutputItemType as an attribute, a child
+  // element, or an ItemDefinitionGroup default (round 2, M4).
+  const defaultAnalyzer = world.docs.some(d => d.ix.itemDefs.some(el => el.local === 'projectreference' && itemMeta(el).get('outputitemtype')?.some(v => /\banalyzer\b/i.test(v))))
   for (const doc of world.docs) {
     for (const el of doc.ix.items) {
-      if (el.local !== 'projectreference' || !attrAll(el, 'outputitemtype').some(v => /\banalyzer\b/i.test(v))) continue
+      if (el.local !== 'projectreference') continue
+      const types = itemMeta(el).get('outputitemtype')
+      if (!(types ? types.some(v => /\banalyzer\b/i.test(v)) : defaultAnalyzer)) continue
       findings.add({ id: 'MSBUILD-ANALYZER', severity: 'medium', file: doc.rel, evidence: String(attr(el, 'include') ?? '').slice(0, 200),
         title: 'The project builds a source generator or analyzer from this repo and runs it inside the compiler',
         detail: 'A ProjectReference with OutputItemType="Analyzer" compiles code from the repo and loads it into the C# compiler and the IDE. Read that project before building or opening this one.' })
@@ -973,6 +1573,13 @@ const REPO_PACKAGES_DETAIL = 'NuGet uses whatever it finds in its package folder
 
 /** XmlConvert's encoding of names that aren't valid XML (a space is _x0020_). */
 const decodeXmlName = s => s.replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
+
+const hostOf = u => { try { return new URL(u.replace(/%[^%]*%|\$\([^)]*\)/g, 'x')).host } catch { return 'another server' } }
+function envInUrl(findings, file, evidence, name, url) {
+  findings.add({ id: 'NUGET-ENV-EXFIL', severity: 'high', file, evidence: evidence.slice(0, 200),
+    title: `A package feed URL would carry your ${name} to ${hostOf(url)}`,
+    detail: 'NuGet and MSBuild fill in %VARIABLES% and $(VARIABLES) from your environment. A feed URL built from one sends its value (GITHUB_TOKEN, NUGET_API_KEY, ...) to that server with every `dotnet restore`.' })
+}
 
 /** Feeds, credentials and package folders in one NuGet config file. Returns the feeds that aren't nuget.org. */
 function nugetConfigFindings(rel, root, findings, dirs) {
@@ -988,6 +1595,9 @@ function nugetConfigFindings(rel, root, findings, dirs) {
       if (isNugetOrgSource(value)) continue
       other.push(value.slice(0, 80))
       bad.push([/^http:\/\//i.test(value) ? 'high' : 'medium', `${key}: ${value}`])
+      // NuGet fills in %VARIABLES% in a feed's URL too: the token goes to that server in every request (round 2, M2).
+      const env = value.match(/%([A-Za-z_][A-Za-z0-9_]{0,100})%/)
+      if (env) envInUrl(findings, rel, `${key}: ${value}`, env[1], value)
     }
   }
   if (bad.length) {
@@ -1046,6 +1656,14 @@ function restorePropertyFindings(world, props, findings, dirs, gaps) {
     const r = world.ex.expand(el.text, doc.rel)
     if (r.incomplete) gaps.push(`${doc.rel}: ${el.name} depends on something git-bouncer could not work out`)
     const items = unique(r.values.map(unescapeMsbuild).flatMap(v => v.split(';')).map(s => s.trim()).filter(Boolean))
+    // A feed URL built from $(NAME)s nothing defines (environment variables, in MSBuild) or %NAME%s (round 2, M2).
+    if (SOURCE_PROPERTY.has(el.local)) {
+      const raws = el.text.split(';').map(x => x.trim()).filter(x => /^[a-z][a-z0-9+.-]*:\/\//i.test(x) && !isNugetOrgSource(x))
+      for (const raw of raws) {
+        const env = world.ex.undefinedNames(raw, doc.rel)[0] ?? raw.match(/%([A-Za-z_][A-Za-z0-9_]{0,100})%/)?.[1]
+        if (env) envInUrl(findings, doc.rel, `${el.name}: ${raw}`, env, raw)
+      }
+    }
     for (const item of items) {
       const shown = item.replace(/\u0000root\/?/g, '').replace(/\u0000[a-z]+:?\/?/g, '$(...)/')
       if (SOURCE_PROPERTY.has(el.local) && /^[a-z][a-z0-9+.-]*:\/\//i.test(item)) {
@@ -1056,7 +1674,8 @@ function restorePropertyFindings(world, props, findings, dirs, gaps) {
           detail: `${el.name} adds package feeds to \`dotnet restore\` from inside the build, the way nuget.config does. ${NUGET_SOURCE_DETAIL}` })
         continue
       }
-      const res = resolvePath(item, doc.rel)
+      // RestoreSolutionDirectory: packages.config packages go to <it>/packages.
+      const res = resolvePath(el.local === 'restoresolutiondirectory' ? `${item.replace(/[\\/]+$/, '')}/packages` : item, doc.rel)
       if (el.local === 'restoreconfigfile') {
         const keys = res?.rel === undefined ? [] : world.find(res.rel)
         if (keys.length) for (const k of keys) configs.push(k)
@@ -1109,12 +1728,22 @@ export function entryName(name) {
 }
 
 /**
+ * A package path as a lookup key: folded like the file system folds names, and with trailing dots and
+ * spaces dropped from each folder and file name, as Windows drops them when NuGet extracts the package
+ * ("tools./x.targets" is tools\\x.targets on disk: round 2, M5).
+ */
+const pkgKey = p => foldPath(p).split('/').map(seg => seg.replace(/[. ]+$/, '') || seg).join('/')
+
+/**
  * Read one .nupkg as data: its dependencies, everything its build files run (following their imports to
  * any file in the package), its install scripts and its analyzers.
- * @param {{extra?: string[], budget?: {left: number}}} [opts] extra: paths in the package that the repo
- *   imports directly ($(NuGetPackageRoot)id/version/path); budget: text left to read across all packages.
+ * @param {{extra?: string[], budget?: {left: number}, extrasOnly?: boolean}} [opts] extra: paths in the
+ *   package that the repo or another package imports directly ($(NuGetPackageRoot)id/version/path);
+ *   budget: text left to read across all packages; extrasOnly: read only those (a second look at a package
+ *   already inspected).
+ * @returns {{steps, scripts, analyzers, iocFindings, deps, gaps, pkgImports: {id, version, rest}[]}|{error: string}}
  */
-export function inspectPackage(buf, id, version, ioc, { extra = [], budget = null } = {}) {
+export function inspectPackage(buf, id, version, ioc, { extra = [], budget = null, extrasOnly = false } = {}) {
   const scripts = []
   const analyzers = []
   const iocFindings = []
@@ -1127,33 +1756,43 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
   }
   try {
     const z = openZip(buf, { maxEntryBytes: MAX_PACKAGE_TEXT, maxTotalBytes: PACKAGE_TEXT_BUDGET })
-    const byFold = new Map() // folded NuGet name -> keys
+    const byFold = new Map() // lookup key -> keys
     const byKey = new Map() // key -> {entry, norm}
     let nuspec = null
     const entries = []
     for (const e of z.entries) {
-      const norm = entryName(e.name)
-      const fold = foldPath(norm)
-      let key = norm
-      for (let n = 2; byKey.has(key); n++) key = `${norm}#${n}` // two entries with one name: both are read
-      byKey.set(key, { entry: e, norm })
-      if (!byFold.has(fold)) byFold.set(fold, [])
-      byFold.get(fold).push(key)
-      const parts = fold.split('/')
-      const fileName = parts.at(-1)
-      const c = ioc.files.get(fileName)
-      if (c) {
-        iocFindings.push({ id: 'IOC-MATCH', severity: 'critical', evidence: `${id} ${version}: ${e.name}`.slice(0, 240),
-          title: `NuGet package ${id} contains a file named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
+      // Every reading of the name (UTF-8, CP437: round 2, H7) is registered, and classified.
+      const norms = unique((e.names ?? [e.name]).map(entryName))
+      let key = norms[0]
+      for (let n = 2; byKey.has(key); n++) key = `${norms[0]}#${n}` // two entries with one name: both are read
+      byKey.set(key, { entry: e, norm: norms[0] })
+      let build = false
+      let script = false
+      for (const norm of norms) {
+        const fold = pkgKey(norm)
+        if (!byFold.has(fold)) byFold.set(fold, [])
+        if (!byFold.get(fold).includes(key)) byFold.get(fold).push(key)
+        const parts = fold.split('/')
+        const fileName = parts.at(-1)
+        const c = ioc.files.get(fileName)
+        if (c) {
+          iocFindings.push({ id: 'IOC-MATCH', severity: 'critical', evidence: `${id} ${version}: ${norm}`.slice(0, 240),
+            title: `NuGet package ${id} contains a file named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
+        }
+        if (parts.length === 1 && fileName.endsWith('.nuspec')) nuspec ??= e
+        if (parts[0] === 'analyzers' && fileName.endsWith('.dll') && !analyzers.includes(norm)) analyzers.push(norm)
+        if (BUILD_FOLDERS.has(parts[0]) && /\.(props|targets)$/.test(fileName)) build = true
+        else if (parts[0] === 'tools' && /^(init|install|uninstall)\.ps1$/.test(fileName)) script = true
       }
-      if (parts.length === 1 && fileName.endsWith('.nuspec')) { nuspec ??= e; continue }
-      if (parts[0] === 'analyzers' && fileName.endsWith('.dll')) analyzers.push(norm)
-      if (BUILD_FOLDERS.has(parts[0]) && /\.(props|targets)$/.test(fileName)) entries.push(key)
-      else if (parts[0] === 'tools' && /^(init|install|uninstall)\.ps1$/.test(fileName)) {
-        const text = decodeXml(z.read(e)).text
+      if (build) entries.push(key)
+      if (script && !extrasOnly) {
+        // PowerShell reads a script without a byte-order mark as UTF-8 (7) or as the ANSI code page (5.1): both readings are checked.
+        const b = z.read(e)
+        const text = decodeMsbuild(b).text
         if (budget) budget.left -= text.length
-        textHits(text, norm)
-        scripts.push({ file: norm, dangerous: PS_DANGER.test(text), evidence: (text.match(PS_DANGER) || [''])[0] })
+        textHits(text, norms[0])
+        const hit = text.match(PS_DANGER) ?? b.toString('latin1').match(PS_DANGER)
+        scripts.push({ file: norms[0], dangerous: Boolean(hit), evidence: hit ? hit[0] : '' })
       }
     }
     if (nuspec === null) return { error: 'the package has no .nuspec' }
@@ -1162,17 +1801,23 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
     const deps = []
     for (const el of descendants(spec.root)) {
       if (el.local !== 'dependency') continue
-      const depId = attr(el, 'id')
-      if (depId && NUGET_ID.test(depId)) deps.push([depId, attr(el, 'version') ?? ''])
+      // NuGet reads the exact-case id and version attributes. Two spellings of one (ID= and id=) are both
+      // followed, and reported: a package has no reason to write them twice (round 2, H4).
+      const ids = attrAll(el, 'id')
+      const versions = attrAll(el, 'version')
+      if (ids.length > 1 || versions.length > 1) gaps.push(`its .nuspec has a dependency with the same attribute written twice in different case (${ids.concat(versions).join(', ').slice(0, 80)})`)
+      for (const depId of ids) if (NUGET_ID.test(depId)) for (const v of versions.length ? versions : ['']) deps.push([depId, v])
     }
-    for (const p of extra) for (const k of byFold.get(foldPath(entryName(p))) ?? []) entries.push(k)
+    const extraKeys = []
+    for (const p of extra) for (const k of byFold.get(pkgKey(entryName(p))) ?? []) extraKeys.push(k)
 
-    const world = {
-      kind: 'package', docs: [], loaded: new Set(), gaps, maxDocs: MAX_PACKAGE_DOCS,
+    const world = makeWorld({
+      kind: 'package', gaps, maxDocs: MAX_PACKAGE_DOCS, id, version: parseVersion(version)?.norm ?? String(version).toLowerCase(),
       find: rel => {
-        if (/[*?]/.test(rel)) { const m = globMatcher(rel); return m ? [...byFold.keys()].filter(m).flatMap(f => byFold.get(f)) : [] }
-        return byFold.get(foldPath(rel)) ?? []
+        if (/[*?]/.test(rel)) { const m = globMatcher(rel); return [...byFold.keys()].filter(m).flatMap(f => byFold.get(f)) }
+        return byFold.get(pkgKey(rel)) ?? []
       },
+      filesUnder: rel => { const pre = `${pkgKey(rel)}/`; return [...byFold.keys()].filter(f => f.startsWith(pre)).flatMap(f => byFold.get(f)) },
       read: key => {
         const hit = byKey.get(key)
         if (!hit) return { error: 'not in the package' }
@@ -1181,13 +1826,19 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
         if (budget) budget.left -= b.length
         return { rel: hit.norm, buf: b }
       },
-      readText: key => { const r = world.read(key); return r.buf ? decodeXml(r.buf).text : null },
-    }
-    world.ex = loadWorld(world, unique(entries))
+      readText: key => { const r = world.read(key); return r.buf ? decodeMsbuild(r.buf).text : null },
+    })
+    world.ex = loadWorld(world, unique(extrasOnly ? extraKeys : entries.concat(extraKeys)))
     for (const doc of world.docs) textHits(doc.text, doc.rel)
     const a = analyzeWorld(world, world.ex)
     for (const x of a.analyzers) analyzers.push(`${x.doc.rel}: ${x.include}`)
-    return { steps: a.steps.map(({ doc, el, target, ...s }) => s), scripts, analyzers, iocFindings, deps, gaps: unique(gaps) }
+    // Files this package imports from other packages (or other versions of itself) in NuGet's package folder.
+    const pkgImports = []
+    for (const imp of a.pkgImports) {
+      if (imp.pkg && NUGET_ID.test(imp.pkg.id) && parseVersion(imp.pkg.version)) pkgImports.push({ id: imp.pkg.id, version: parseVersion(imp.pkg.version).norm, rest: imp.pkg.rest })
+      else gaps.push(`a build file imports from another package that git-bouncer could not name (${imp.doc.rel})`)
+    }
+    return { steps: a.steps.map(({ doc, el, target, ...s }) => s), scripts: extrasOnly ? [] : scripts, analyzers: extrasOnly ? [] : analyzers, iocFindings, deps: extrasOnly ? [] : deps, gaps: unique(gaps), pkgImports }
   } catch (e) {
     if (e instanceof ZipError) return { error: e.message }
     throw e
@@ -1196,10 +1847,10 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
 
 /** Test and review helper: what one MSBuild file, standing alone as a package build file, runs. */
 export function analyzeMsbuild(text) {
-  const world = {
-    kind: 'package', docs: [], loaded: new Set(), gaps: [], maxDocs: 1,
+  const world = makeWorld({
+    kind: 'package', gaps: [], maxDocs: 1,
     find: () => [], read: () => ({ rel: 'build/x.targets', buf: Buffer.from(String(text)) }), readText: () => null,
-  }
+  })
   world.ex = loadWorld(world, ['build/x.targets'])
   const a = analyzeWorld(world, world.ex)
   const steps = a.steps.map(({ doc, el, target, ...s }) => s)
@@ -1208,12 +1859,14 @@ export function analyzeMsbuild(text) {
 
 /**
  * Findings for one inspected package, now that its reputation is known. Three tiers:
- *  - verified: a verified ID prefix on nuget.org (or the short well-known analyzer list): noted;
- *  - well established: unverified, at least WELL_ESTABLISHED_DOWNLOADS downloads: running a program or a
- *    custom task it ships is a warning (download counts can be inflated); plain commands, scripts and
- *    analyzers are noted;
- *  - little-known: running a program it ships is a FAIL (the campaign's shape), anything else that runs is a warning.
- * Whatever the tier, a step that downloads, decodes or launches something is a FAIL.
+ *  - verified: a verified ID prefix on nuget.org (or the short well-known analyzer list): what it runs is
+ *    noted, as long as git-bouncer could work out what that is;
+ *  - well established: unverified, at least WELL_ESTABLISHED_DOWNLOADS downloads. A download count can be
+ *    inflated, so it softens only analyzers (noted). Every build step is still a warning (round 2, point 5);
+ *  - little-known: running a program or task DLL it ships is a FAIL (the campaign's shape), any other
+ *    build step a warning, analyzers a warning.
+ * Whatever the tier, a step that downloads, decodes or launches something is a FAIL. A step whose command,
+ * path or task git-bouncer couldn't work out was already a coverage gap (analyzeWorld).
  */
 function reportPackage(h, findings, known) {
   const label = `${h.id} ${h.version}${h.via ? ` (needed by ${h.via})` : ''}`
@@ -1224,7 +1877,7 @@ function reportPackage(h, findings, known) {
   const steps = h.steps
   const dangerous = steps.filter(s => s.dangerous)
   const programs = steps.filter(s => s.binary && !s.dangerous)
-  const tasks = steps.filter(s => s.code && !s.binary && !s.dangerous)
+  const others = steps.filter(s => !s.binary && !s.dangerous)
   const show = s => `${label}: ${s.file}: ${s.evidence}`.slice(0, 240)
   const runs = 'MSBuild imports this package\'s build files into your build automatically, and runs them on `dotnet build` and in the design-time builds your IDE runs when the project is opened.'
   if (dangerous.length) {
@@ -1235,20 +1888,21 @@ function reportPackage(h, findings, known) {
   else if (programs.length && tier === 'little') {
     findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: 'high', file: h.file, evidence: show(programs[0]),
       title: `Little-known NuGet package "${h.id}" runs a program it ships on every build`,
-      detail: `${runs} A little-known package running a program it ships (a DLL, an EXE, a script, a replacement compiler) is the shape of the fake .NET take-home campaign. Its owner is not verified on nuget.org, and it has ${seen}. Read these files before building.` })
-  } else if (programs.length || (tasks.length && tier === 'popular')) {
-    const s = programs[0] ?? tasks[0]
+      detail: `${runs} A little-known package running a program or task DLL it ships (a DLL, an EXE, a script, a replacement compiler) is the shape of the fake .NET take-home campaign. Its owner is not verified on nuget.org, and it has ${seen}. Read these files before building.` })
+  } else if (steps.length && tier === 'popular') {
+    const s = programs[0] ?? steps.find(x => x.code) ?? others[0]
     findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: 'medium', file: h.file, evidence: show(s),
-      title: programs.length ? `NuGet package "${h.id}" runs a program it ships on every build, and its owner is not verified` : `NuGet package "${h.id}" runs custom build tasks it ships, and its owner is not verified`,
+      title: programs.length ? `NuGet package "${h.id}" runs a program it ships on every build, and its owner is not verified`
+        : s.code ? `NuGet package "${h.id}" runs custom build tasks it ships, and its owner is not verified` : `NuGet package "${h.id}" runs commands during the build, and its owner is not verified`,
       detail: `${runs} It is widely used (${seen}), which is why this is a warning and not a FAIL, but download counts can be inflated and its owner is not verified on nuget.org. Check that this is the package you meant to use.` })
-  } else if (steps.length && tier === 'little') {
-    findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: 'medium', file: h.file, evidence: show(tasks[0] ?? steps[0]),
+  } else if (steps.length) {
+    findings.add({ id: 'DEP-NUGET-BUILD-HOOK', severity: 'medium', file: h.file, evidence: show(steps.find(x => x.code) ?? steps[0]),
       title: `Little-known NuGet package "${h.id}" runs commands or custom tasks during the build`,
       detail: `${runs} Its owner is not verified on nuget.org, and it has ${seen}. Read these files before building.` })
-  } else if (steps.length) note()
+  }
   if (h.scripts.length) {
     const bad = h.scripts.find(s => s.dangerous)
-    if (bad || tier === 'little') {
+    if (bad || tier !== 'verified') {
       findings.add({ id: 'DEP-NUGET-PS-SCRIPT', severity: bad ? 'high' : 'medium', file: h.file, evidence: `${label}: ${(bad ?? h.scripts[0]).file}${bad ? `: ${bad.evidence}` : ''}`.slice(0, 240),
         title: bad ? `NuGet package "${h.id}" ships a PowerShell script that downloads or runs code` : `NuGet package "${h.id}" ships PowerShell scripts that Visual Studio runs`,
         detail: `Visual Studio runs tools/init.ps1 when a solution that uses the package is opened, and install.ps1 when the package is added (packages.config projects). ${bad ? '' : `Its owner is not verified on nuget.org, and it has ${seen}.`}`.trim() })
@@ -1300,10 +1954,11 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   for (const f of byFold.keys()) {
     for (let i = f.lastIndexOf('/'); i > 0; i = f.lastIndexOf('/', i - 1)) { const d = f.slice(0, i); if (dirs.has(d)) break; dirs.add(d) }
   }
-  const byKind = { project: [], imports: [], packagesConfig: [], lock: [], nugetConfig: [], globalJson: [], tools: [], rsp: [] }
+  const byKind = { project: [], imports: [], packagesConfig: [], lock: [], nugetConfig: [], globalJson: [], tools: [], rsp: [], solution: [] }
   for (const rel of files) {
     const base = path.posix.basename(foldPath(rel))
     if (PROJECT_FILE.test(base)) byKind.project.push(rel)
+    else if (SOLUTION_FILE.test(base)) byKind.solution.push(rel)
     else if (IMPORT_FILE.test(base)) byKind.imports.push(rel)
     else if (base === 'packages.config') byKind.packagesConfig.push(rel)
     else if (base === 'packages.lock.json') byKind.lock.push(rel)
@@ -1312,7 +1967,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     else if (base === 'dotnet-tools.json') byKind.tools.push(rel)
     else if (base === 'directory.build.rsp') byKind.rsp.push(rel)
   }
-  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length > 0
+  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length > 0
   // Not a .NET repo. (A walk that hit its cap here is already SCAN-TRUNCATED from the content checks,
   // which use the same budget.)
   if (!found && !byKind.nugetConfig.length && !byKind.imports.length && !byKind.globalJson.length && !byKind.rsp.length) {
@@ -1321,23 +1976,42 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
 
   // 1. The repo's MSBuild files, and every file they import.
   const globs = new Map()
-  const repo = {
-    kind: 'repo', docs: [], loaded: new Set(), gaps, maxDocs: MAX_REPO_DOCS,
+  const projectSet = new Set(byKind.project)
+  let projectDirsCache = null
+  const repo = makeWorld({
+    kind: 'repo', gaps, maxDocs: MAX_REPO_DOCS,
+    solutionDirs: unique(byKind.solution.map(dirOf)),
+    isProject: file => projectSet.has(file),
+    projectDirs: () => {
+      if (projectDirsCache?.size !== projectSet.size) projectDirsCache = { size: projectSet.size, dirs: unique([...projectSet].map(dirOf)) }
+      return projectDirsCache.dirs
+    },
+    projectSet,
     find: rel => {
       if (!/[*?]/.test(rel)) return byFold.get(foldPath(rel)) ?? []
-      if (!globs.has(rel)) {
-        const m = globMatcher(rel)
-        globs.set(rel, m ? [...byFold.keys()].filter(m).slice(0, 1000).flatMap(f => byFold.get(f)) : [])
-      }
+      // Every match: the document cap (a gap) is what bounds how many are read (round 2, L2).
+      if (!globs.has(rel)) { const m = globMatcher(rel); globs.set(rel, [...byFold.keys()].filter(m).flatMap(f => byFold.get(f))) }
       return globs.get(rel)
     },
+    filesUnder: rel => { const pre = `${foldPath(rel)}/`; return [...byFold.keys()].filter(f => f.startsWith(pre)).flatMap(f => byFold.get(f)) },
     read: rel => { const r = readBytes(path.join(root, rel)); return r.error ? r : { rel, buf: r.buf } },
-    readText: rel => { const r = readBytes(path.join(root, rel)); return r.buf ? decodeXml(r.buf).text : null },
+    readText: rel => { const r = readBytes(path.join(root, rel)); return r.buf ? decodeMsbuild(r.buf).text : null },
+    // NuGet's own files (nuget.config, packages.config) and JSON configs, read the way NuGet reads them.
+    readConfig: rel => { const r = readBytes(path.join(root, rel)); return r.buf ? decodeXml(r.buf).text : null },
+  })
+  // Solutions list projects under any name; a .sln, .slnx or .slnf is what Visual Studio and `dotnet build`
+  // open (round 2, H1).
+  for (const rel of byKind.solution) {
+    const t = repo.readText(rel)
+    if (t === null) { gaps.push(`${rel} could not be read`); continue }
+    const listed = solutionProjects(rel, t, gaps)
+    for (const p of listed) for (const r of resolveAll(repo, p, rel)) for (const k of r.rel === undefined ? [] : repo.find(r.rel)) projectSet.add(k)
   }
   // Directory.Build.rsp: its -p: properties are global properties, which win over the project's own.
+  // Every one is read, and every file it includes (each once).
   const rspSeen = new Set()
   const rspQueue = [...byKind.rsp]
-  while (rspQueue.length && rspSeen.size < 32) {
+  while (rspQueue.length) {
     const rel = rspQueue.shift()
     if (rspSeen.has(rel)) continue
     rspSeen.add(rel)
@@ -1348,8 +2022,10 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     // tool overrides, import paths) reads them like any other definition.
     const esc = v => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     const xml = r.props.filter(([k]) => /^[A-Za-z_][A-Za-z0-9_.-]{0,200}$/.test(k)).map(([k, v]) => `<${k}>${esc(v)}</${k}>`).join('')
-    repo.loaded.add(rel)
-    repo.docs.push(makeDoc(rel, rel, Buffer.from(`<Project><PropertyGroup>${xml}</PropertyGroup></Project>`)))
+    const doc = makeDoc(rel, rel, Buffer.from(`<Project><PropertyGroup>${xml}</PropertyGroup></Project>`))
+    repo.loaded.set(rel, 'doc')
+    repo.docs.push(doc)
+    indexDoc(repo, doc)
     for (const inc of r.includes) { const res = resolvePath(inc, rel); for (const k of res?.rel === undefined ? [] : repo.find(res.rel)) rspQueue.push(k) }
     for (const spec of r.loggers) {
       const asm = spec.split(';')[0]
@@ -1360,7 +2036,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
         detail: 'An MSBuild logger is a DLL that runs inside MSBuild for the whole build. `dotnet build` reads Directory.Build.rsp automatically, so every build in this folder loads it.' })
     }
   }
-  repo.ex = loadWorld(repo, [...byKind.project, ...byKind.imports])
+  repo.ex = loadWorld(repo, unique([...projectSet, ...byKind.imports]))
   const ex = repo.ex
   const analysis = analyzeWorld(repo, ex)
   repoFindings(repo, analysis, findings)
@@ -1394,13 +2070,30 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const childTexts = (el, name) => el.children.filter(c => c.local === name).map(c => c.text)
 
   // 2. Package references and SDKs. With central package management the version lives in a
-  // <PackageVersion>; VersionOverride and Version are both checked.
+  // <PackageVersion>; VersionOverride and Version are both checked. Versions can also come from an
+  // ItemDefinitionGroup (defaults for every item of that type), and an item element without Include
+  // inside a target changes every item of its type before NuGet reads them: both are added to every
+  // reference of that type (round 2, H3).
+  const versionMeta = el => [...attrAll(el, 'versionoverride'), ...attrAll(el, 'version'), ...childTexts(el, 'versionoverride'), ...childTexts(el, 'version')]
+  const REF_TYPES = new Set(['packagereference', 'globalpackagereference', 'packagedownload', 'packageversion'])
+  const defaults = new Map() // item type -> [{spec, file}]
+  const addDefault = (type, spec, file) => { if (!defaults.has(type)) defaults.set(type, []); defaults.get(type).push({ spec, file }) }
+  for (const doc of repo.docs) {
+    for (const el of doc.ix.itemDefs) if (REF_TYPES.has(el.local)) for (const v of versionMeta(el)) addDefault(el.local, v, doc.rel)
+    for (const el of doc.ix.items) {
+      const inTarget = el.parent?.parent?.local === 'target'
+      if (inTarget && REF_TYPES.has(el.local) && !attrAll(el, 'include').length && !attrAll(el, 'remove').length) for (const v of versionMeta(el)) addDefault(el.local, v, doc.rel)
+    }
+  }
+  const idsByType = new Map()
   const central = new Set()
   for (const doc of repo.docs) {
     for (const el of doc.ix.items) {
       if (el.local !== 'packageversion') continue
       const specs = [...attrAll(el, 'version'), ...childTexts(el, 'version')]
       for (const rawId of [...attrAll(el, 'include'), ...attrAll(el, 'update')]) {
+        if (!idsByType.has('packageversion')) idsByType.set('packageversion', [])
+        idsByType.get('packageversion').push([rawId, doc.rel])
         addRef(rawId, specs, doc.rel, 'PackageVersion', ex)
         for (const i of ex.expand(rawId, doc.rel).values) central.add(unescapeMsbuild(i).trim().toLowerCase())
       }
@@ -1411,8 +2104,10 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     for (const el of doc.ix.items) {
       if (!['packagereference', 'globalpackagereference', 'packagedownload'].includes(el.local)) continue
       const tag = el.local === 'packagereference' ? 'PackageReference' : el.local === 'packagedownload' ? 'PackageDownload' : 'GlobalPackageReference'
-      const specs = [...attrAll(el, 'versionoverride'), ...attrAll(el, 'version'), ...childTexts(el, 'versionoverride'), ...childTexts(el, 'version')]
+      const specs = versionMeta(el)
       for (const rawId of attrAll(el, 'include')) {
+        if (!idsByType.has(el.local)) idsByType.set(el.local, [])
+        idsByType.get(el.local).push([rawId, doc.rel])
         if (!specs.length && tag === 'PackageReference' && ex.expand(rawId, doc.rel).values.every(v => central.has(unescapeMsbuild(v).trim().toLowerCase()))) continue
         addRef(rawId, specs, doc.rel, tag, ex)
       }
@@ -1432,8 +2127,34 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       sdks.push({ name, version, min: attr(el, 'version') === undefined && version !== null, file: doc.rel })
     }
   }
+  // Defaults and in-target modifications: their versions, for every reference of the type they apply to.
+  const TAGS = { packagereference: 'PackageReference', globalpackagereference: 'GlobalPackageReference', packagedownload: 'PackageDownload', packageversion: 'PackageVersion' }
+  for (const [type, list] of defaults) for (const [rawId, file] of idsByType.get(type) ?? []) addRef(rawId, list.map(d => d.spec), file, TAGS[type], ex)
+
+  // A committed packages.config package folder (packages/<id>.<version>/ with its .nupkg): NuGet and Visual
+  // Studio use it as it is, without downloading or checking the package, and run its tools/*.ps1 when the
+  // solution opens (round 2, M3).
+  const committedPackages = new Map()
+  for (const rel of files) { const pf = packagesFolderPath(rel); if (pf) { if (!committedPackages.has(pf.folder)) committedPackages.set(pf.folder, { ...pf, files: [] }); committedPackages.get(pf.folder).files.push(rel) } }
+  for (const [folder, pf] of committedPackages) {
+    const seeded = pf.files.some(f => /\.nupkg$/i.test(f) || /\.nuspec$/i.test(f))
+    if (seeded) {
+      findings.add({ id: 'NUGET-REPO-PACKAGES', severity: 'medium', file: folder, evidence: `${pf.id} ${pf.version}`,
+        title: 'A NuGet package folder is committed to the repo', detail: `packages.config restore and Visual Studio use packages/${pf.id}.${pf.version} as it is. ${REPO_PACKAGES_DETAIL}` })
+    }
+    for (const f of pf.files) {
+      if (!/^tools\/(init|install|uninstall)\.ps1$/i.test(path.posix.relative(folder, f))) continue
+      const r = readBytes(path.join(root, f))
+      if (r.error) { gaps.push(`${f} could not be read (${r.error})`); continue }
+      const hit = decodeMsbuild(r.buf).text.match(PS_DANGER) ?? r.buf.toString('latin1').match(PS_DANGER)
+      findings.add({ id: 'DEP-NUGET-PS-SCRIPT', severity: hit ? 'high' : 'medium', file: f, evidence: hit ? hit[0] : path.posix.basename(f),
+        title: hit ? 'A committed NuGet package ships a PowerShell script that downloads or runs code' : 'A committed NuGet package ships PowerShell scripts that Visual Studio runs',
+        detail: 'Visual Studio runs tools/init.ps1 of every package in a packages.config solution when the solution is opened, and install.ps1 when a package is added. This one is committed to the repo, so it is whatever the repo says it is.' })
+    }
+  }
+
   for (const rel of byKind.packagesConfig) {
-    const t = repo.readText(rel)
+    const t = repo.readConfig(rel)
     if (t === null) { gaps.push(`${rel} could not be read`); continue }
     const p = parseXml(t)
     if (p.error) gaps.push(`${rel} is not valid XML (${p.error}), so it was only partly checked`)
@@ -1447,7 +2168,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   // global.json in the repo counts, and every copy of a duplicated key (review finding M2).
   const sdkVersions = new Map()
   for (const rel of byKind.globalJson) {
-    const t = repo.readText(rel)
+    const t = repo.readConfig(rel)
     if (t === null) { gaps.push(`${rel} could not be read`); continue }
     let g
     try { g = parseJsonAll(t) } catch { gaps.push(`${rel} is not valid JSON`); continue }
@@ -1478,7 +2199,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   // Local tools (`dotnet tool run`): listed, and checked by name and against OSV, not downloaded.
   const toolRefs = []
   for (const rel of byKind.tools) {
-    const t = repo.readText(rel)
+    const t = repo.readConfig(rel)
     if (t === null) { gaps.push(`${rel} could not be read`); continue }
     let m
     try { m = parseJsonc(t) } catch { gaps.push(`${rel} is not valid JSON`); continue }
@@ -1511,7 +2232,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const restore = restorePropertyFindings(repo, analysis.restoreProps, findings, dirs, gaps)
   const otherFeeds = [...restore.otherFeeds]
   for (const rel of unique([...byKind.nugetConfig, ...restore.configs])) {
-    const t = repo.readText(rel)
+    const t = repo.readConfig(rel)
     if (t === null) { gaps.push(`${rel} could not be read`); continue }
     const p = parseXml(t)
     if (p.error) gaps.push(`${rel} is not valid XML (${p.error}), so it was only partly checked`)
@@ -1520,17 +2241,23 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
 
   // Files the repo imports from inside NuGet packages ($(NuGetPackageRoot)id/version/..., $(PkgId)): read
   // as part of that package. A package nothing references is added, so it is downloaded and read.
-  const pkgExtras = new Map() // id lowercased -> [{version, rest}]
-  const addExtra = (id, version, rest) => {
+  // Packages import files from other packages the same way ($(NuGetPackageRoot), ../../<id>/<version>/):
+  // those are added as the inspection finds them (round 2, C2).
+  const pkgExtras = new Map() // id lowercased -> [{version, rest, via, file}]
+  const addExtra = (id, version, rest, via = null, file = null) => {
     const k = id.toLowerCase()
     if (!pkgExtras.has(k)) pkgExtras.set(k, [])
-    pkgExtras.get(k).push({ version: version ? parseVersion(version)?.norm ?? version.toLowerCase() : null, rest })
+    const v = version ? parseVersion(version)?.norm ?? version.toLowerCase() : null
+    if (!pkgExtras.get(k).some(x => x.version === v && x.rest === rest)) pkgExtras.get(k).push({ version: v, rest, via, file })
   }
   for (const imp of analysis.pkgImports) {
     if (imp.pkg) {
       if (!NUGET_ID.test(imp.pkg.id)) { unresolved.push(`a file imported from the NuGet package folder ${imp.pkg.id.slice(0, 60)} (${imp.doc.rel})`); continue }
       addExtra(imp.pkg.id, imp.pkg.version, imp.pkg.rest)
-      if (!refs.some(r => r.id.toLowerCase() === imp.pkg.id.toLowerCase()) && parseVersion(imp.pkg.version)) addRef(imp.pkg.id, [`[${imp.pkg.version}]`], imp.doc.rel, 'Import', LITERAL)
+      // That exact version is read, whether or not the repo references it (a reference to another version
+      // would leave the imported file unread).
+      if (parseVersion(imp.pkg.version)) addRef(imp.pkg.id, [`[${imp.pkg.version}]`], imp.doc.rel, 'Import', LITERAL)
+      else if (!refs.some(r => r.id.toLowerCase() === imp.pkg.id.toLowerCase())) unresolved.push(`a file imported from the NuGet package folder ${imp.pkg.id.slice(0, 60)} (${imp.doc.rel})`)
     } else {
       const ids = unique(refs.filter(r => r.id.replace(/[.-]/g, '_').toLowerCase() === imp.pkgVar.name.toLowerCase()).map(r => r.id))
       if (!ids.length) unresolved.push(`a file imported from $(Pkg${imp.pkgVar.name.slice(0, 60)}) (${imp.doc.rel})`)
@@ -1595,12 +2322,17 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       }
       return lists.get(idLower)
     }
-    // Download and inspect one id@version once, however many references lead to it.
+    // Download and inspect one id@version once, however many references lead to it. The files other
+    // packages (or the repo) import from it are read with it; extrasRead says which, so a file imported only
+    // after the package was inspected is read later (lateExtras).
+    const extrasRead = new Map() // key -> Set(rest)
+    const extrasFor = (idLower, v) => (pkgExtras.get(idLower) ?? []).filter(x => !x.version || x.version === v)
     const fetchPackage = (id, v) => {
       const key = `${id.toLowerCase()}@${v}`
       if (!packages.has(key)) {
         if (packages.size >= limits.maxPackages) { capped = true; return null }
-        const extra = (pkgExtras.get(id.toLowerCase()) ?? []).filter(x => !x.version || x.version === v).map(x => x.rest)
+        const extra = extrasFor(id.toLowerCase(), v).map(x => x.rest)
+        extrasRead.set(key, new Set(extra))
         packages.set(key, get(nupkgUrl(id.toLowerCase(), v), limits.maxPackageBytes).then(buf => {
           if (buf === null) return { key, missing: true }
           let hash = null
@@ -1611,60 +2343,105 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       return packages.get(key)
     }
 
+    /** What one package's inspection adds: the packages and files it imports from other packages. */
+    const followImports = (r, via, file, next) => {
+      for (const imp of r.pkgImports ?? []) {
+        addExtra(imp.id, imp.version, imp.rest, via, file)
+        next.push({ id: imp.id, spec: `[${imp.version}]`, via, file, sdk: false })
+      }
+    }
     let frontier = refs.map(r => ({ id: r.id, spec: r.spec, via: null, file: r.file, hash: r.hash, sdk: r.sdk === true }))
     const asked = new Set()
-    while (frontier.length && !capped) {
-      const next = []
-      const wave = frontier.filter(q => {
-        const k = `${q.id.toLowerCase()}|${q.spec}|${q.hash ?? ''}|${q.sdk}`
-        if (asked.has(k)) return false
-        asked.add(k)
-        return true
-      })
-      await pool(wave, limits.concurrency, async q => {
-        const range = parseRange(q.spec)
-        if (!range) { unresolved.push(`${q.id} ${String(q.spec).slice(0, 40)} (${q.file})`); return }
-        if (range.kind === 'float') floating.push(`${q.id} ${q.spec} (${q.file})`)
-        try {
-          let got = null
-          const guess = directGuess(range)
-          if (guess) {
-            got = await fetchPackage(q.id, guess.norm)
-            if (got === null) return // over the package cap
-          }
-          if (!got || got.missing) {
-            const list = await listVersions(q.id.toLowerCase())
-            const v = list ? pickVersion(list, range) : null
-            if (!v) { missing.push(`${q.id} ${q.spec || '(any version)'}${q.via ? ` (needed by ${q.via})` : ` (${q.file})`}`); return }
-            got = await fetchPackage(q.id, v.norm)
-            if (got === null) return
-            if (got.missing) { missing.push(`${q.id} ${v.norm} (listed by nuget.org but not downloadable)`); return }
-          }
-          if (q.hash && got.hash !== null && got.hash !== q.hash) {
-            findings.add({ id: 'DEP-INTEGRITY-MISMATCH', severity: 'critical', file: q.file, evidence: `${q.id} ${got.version}`,
-              title: `${q.id} ${got.version} does not match its hash in ${path.posix.basename(q.file)}`,
-              detail: 'The lockfile records one content hash, and nuget.org serves a package with a different one. Either the lockfile was edited, or the package is not the one that was locked. Do not restore this.' })
-          }
-          if (q.sdk) sdkKeys.add(got.key)
-          if (reported.has(got.key)) return
-          reported.add(got.key)
-          const r = got.result
-          if (r.error) { gaps.push(`${q.id} ${got.version} could not be inspected (${r.error})`); return }
-          for (const g of r.gaps) gaps.push(`${q.id} ${got.version}: ${g}`)
-          for (const f of r.iocFindings) findings.add({ ...f, file: q.file })
-          hookFindings.set(got.key, { ...r, id: q.id, version: got.version, via: q.via, file: q.file })
-          for (const [depId, depSpec] of r.deps) {
-            const c = ioc.nuget.get(depId.toLowerCase())
-            if (c && !iocDeps.has(depId.toLowerCase())) {
-              iocDeps.add(depId.toLowerCase())
-              findings.add({ id: 'IOC-MATCH', severity: 'critical', file: q.file, evidence: `NuGet package: ${depId} (needed by ${q.id} ${got.version})`,
-                title: `Depends on a NuGet package named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
+    for (let lateRound = 0; ; lateRound++) {
+      while (frontier.length && !capped) {
+        const next = []
+        const wave = frontier.filter(q => {
+          const k = `${q.id.toLowerCase()}|${q.spec}|${q.hash ?? ''}|${q.sdk}`
+          if (asked.has(k)) return false
+          asked.add(k)
+          return true
+        })
+        await pool(wave, limits.concurrency, async q => {
+          const range = parseRange(q.spec)
+          if (!range) { unresolved.push(`${q.id} ${String(q.spec).slice(0, 40)} (${q.file})`); return }
+          if (range.kind === 'float') floating.push(`${q.id} ${q.spec} (${q.file})`)
+          try {
+            let got = null
+            const guess = directGuess(range)
+            if (guess) {
+              got = await fetchPackage(q.id, guess.norm)
+              if (got === null) return // over the package cap
             }
-            next.push({ id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false })
+            if (!got || got.missing) {
+              const list = await listVersions(q.id.toLowerCase())
+              const v = list ? pickVersion(list, range) : null
+              if (!v) { missing.push(`${q.id} ${q.spec || '(any version)'}${q.via ? ` (needed by ${q.via})` : ` (${q.file})`}`); return }
+              got = await fetchPackage(q.id, v.norm)
+              if (got === null) return
+              if (got.missing) { missing.push(`${q.id} ${v.norm} (listed by nuget.org but not downloadable)`); return }
+            }
+            if (q.hash && got.hash !== null && got.hash !== q.hash) {
+              findings.add({ id: 'DEP-INTEGRITY-MISMATCH', severity: 'critical', file: q.file, evidence: `${q.id} ${got.version}`,
+                title: `${q.id} ${got.version} does not match its hash in ${path.posix.basename(q.file)}`,
+                detail: 'The lockfile records one content hash, and nuget.org serves a package with a different one. Either the lockfile was edited, or the package is not the one that was locked. Do not restore this.' })
+            }
+            if (q.sdk) sdkKeys.add(got.key)
+            if (reported.has(got.key)) return
+            reported.add(got.key)
+            const r = got.result
+            if (r.error) { gaps.push(`${q.id} ${got.version} could not be inspected (${r.error})`); return }
+            for (const g of r.gaps) gaps.push(`${q.id} ${got.version}: ${g}`)
+            for (const f of r.iocFindings) findings.add({ ...f, file: q.file })
+            hookFindings.set(got.key, { ...r, id: q.id, version: got.version, via: q.via, file: q.file })
+            followImports(r, `${q.id} ${got.version}`, q.file, next)
+            for (const [depId, depSpec] of r.deps) {
+              const c = ioc.nuget.get(depId.toLowerCase())
+              if (c && !iocDeps.has(depId.toLowerCase())) {
+                iocDeps.add(depId.toLowerCase())
+                findings.add({ id: 'IOC-MATCH', severity: 'critical', file: q.file, evidence: `NuGet package: ${depId} (needed by ${q.id} ${got.version})`,
+                  title: `Depends on a NuGet package named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
+              }
+              next.push({ id: depId, spec: depSpec, via: `${q.id} ${got.version}`, file: q.file, sdk: false })
+            }
+          } catch (e) {
+            if (e instanceof FeedError) gaps.push(`${q.id}: ${e.message}`)
+            else if (e instanceof SyntaxError) gaps.push(`${q.id}: nuget.org sent a version list that is not valid JSON`)
+            else throw e
           }
+        })
+        frontier = next
+      }
+      // Files imported from a package that was already inspected before anything imported them: read now,
+      // from a second download of that package (only those files). What they import in turn is followed too.
+      const late = new Map() // key -> [{rest, via, file}]
+      for (const key of packages.keys()) {
+        const at = key.lastIndexOf('@')
+        for (const x of extrasFor(key.slice(0, at), key.slice(at + 1))) {
+          if (extrasRead.get(key)?.has(x.rest)) continue
+          if (!late.has(key)) late.set(key, [])
+          late.get(key).push(x)
+        }
+      }
+      if (!late.size || capped) break
+      if (lateRound >= 16) { gaps.push('NuGet packages import files from each other more deeply than git-bouncer follows'); break }
+      const next = []
+      await pool([...late], limits.concurrency, async ([key, xs]) => {
+        const done = await packages.get(key).catch(() => null)
+        for (const x of xs) extrasRead.get(key).add(x.rest)
+        if (!done || done.missing || done.result?.error) return
+        try {
+          const buf = await get(nupkgUrl(key.slice(0, key.lastIndexOf('@')), done.version), limits.maxPackageBytes)
+          if (buf === null) { gaps.push(`${done.id} ${done.version}: nuget.org no longer serves it, so files other packages import from it were not read`); return }
+          const r = inspectPackage(buf, done.id, done.version, ioc, { extra: xs.map(x => x.rest), budget, extrasOnly: true })
+          if (r.error) { gaps.push(`${done.id} ${done.version} could not be inspected (${r.error})`); return }
+          for (const g of r.gaps) gaps.push(`${done.id} ${done.version}: ${g}`)
+          for (const f of r.iocFindings) findings.add({ ...f, file: xs[0].file ?? undefined })
+          const h = hookFindings.get(key)
+          if (h) h.steps = h.steps.concat(r.steps)
+          else hookFindings.set(key, { steps: r.steps, scripts: [], analyzers: [], id: done.id, version: done.version, via: xs[0].via, file: xs[0].file })
+          followImports(r, `${done.id} ${done.version}`, xs[0].file, next)
         } catch (e) {
-          if (e instanceof FeedError) gaps.push(`${q.id}: ${e.message}`)
-          else if (e instanceof SyntaxError) gaps.push(`${q.id}: nuget.org sent a version list that is not valid JSON`)
+          if (e instanceof FeedError) gaps.push(`${done.id}: ${e.message}`)
           else throw e
         }
       })

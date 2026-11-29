@@ -195,7 +195,10 @@ test('H1: the version MSBuild would use is checked, however the repo dresses up 
     const r = await scan(files, feed)
     assert.equal(r.verdict, 'fail', `${label}: ${ids(r.findings)}`)
   }
-  const fn = await scan({ 'App.csproj': csproj("<PropertyGroup><AcmeVersion>$([System.String]::Concat('1.0.', '1'))</AcmeVersion></PropertyGroup>") }, feed)
+  // A pure property function is worked out (round 2); one that depends on the machine is a gap, not silence.
+  const concat = await scan({ 'App.csproj': csproj("<PropertyGroup><AcmeVersion>$([System.String]::Concat('1.0.', '1'))</AcmeVersion></PropertyGroup>") }, feed)
+  assert.equal(concat.verdict, 'fail', ids(concat.findings))
+  const fn = await scan({ 'App.csproj': csproj("<PropertyGroup><AcmeVersion>$([System.DateTime]::Now.ToString('1.0.1'))</AcmeVersion></PropertyGroup>") }, feed)
   assert.ok(fn.findings.some(f => f.id === 'DEP-NUGET-UNRESOLVED'), `a property function is a gap, not silence: ${ids(fn.findings)}`)
 })
 

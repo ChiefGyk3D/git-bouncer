@@ -19,7 +19,7 @@ import path from 'node:path'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
-import { decodeXml, sniffEncoding } from '../xml.js'
+import { decodeXml, decodeMsbuild, sniffEncoding } from '../xml.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 // Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
@@ -180,12 +180,18 @@ export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMet
  * token rather than one regex over the file: "[^\s]+\.exe" after every "http://" re-reads the rest of the
  * token each time, which is quadratic on a file of "http://http://http://...".
  */
+// Build steps that download, or fetch and run, code. Shared by MSBUILD-EXEC here and by the .NET checks in
+// dotnet.js (their PowerShell-script check adds a few PowerShell-only words), so the two can't drift apart.
+// Includes the one-step fetch-and-run tools (npx -y, dotnet dnx, pip install, node -e with a URL), PowerShell's
+// irm/iex and WebClient + Assembly.Load (1.1.0 review round 2, H6).
+export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|RestMethod|Expression)\b|\b(iwr|irm|iex)\b|\bcurl\b|\bwget\b|\bWebClient\b|Start-BitsTransfer|Reflection\.Assembly\]?\s*::\s*Load|\bAssembly\]?\s*::\s*Load(From|File)?\b|\bnpx(\.cmd)?\s+(?:-\S+\s+)*(-y|--yes)\b|\bdotnet(\.exe)?["']?\s+(dnx|tool\s+exec)\b|\bpip3?(\.exe)?\s+install\b|-m\s+pip\s+install\b|\b(node|python3?|ruby|perl|php)(\.exe)?["']?\s+(-e|-c|--eval)\b[^\n]{0,400}?\bhttps?\b)/i
+
 // Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
 export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
 
 /** MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more). */
 export function msbuildExecSeverity(text) {
-  const dl = /(DownloadFile|Invoke-WebRequest|curl|wget)/i.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
+  const dl = FETCH_RUN.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
   const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
   return { severity: dl || localBinary ? 'high' : 'medium', localBinary }
 }
@@ -617,7 +623,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
     // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
     if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
-    const text = decode(buf)
+    // MSBuild reads its files as UTF-8 unless they start with a byte-order mark, whatever their XML
+    // declaration says; read them the same way (1.1.0 review round 2, C1).
+    const text = isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(decodeMsbuild(buf).text)) ? decodeMsbuild(buf).text : decode(buf)
     if (isLfsPointer(text)) {
       lfs++
       if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
