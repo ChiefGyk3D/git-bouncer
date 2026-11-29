@@ -236,7 +236,8 @@ const STEERING_FILES = ['.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.p
 export function dotnetHandoffNote(pm) {
   if (!pm || (pm.kind !== 'dotnet' && pm.dotnet !== true)) return null
   return 'This is a .NET project. `dotnet restore`, `dotnet build`, and opening it in Visual Studio, Rider or VS Code\'s C# Dev Kit all run MSBuild, ' +
-    'which runs the build steps in the project and in its NuGet packages (the scan listed any it found). git-bouncer does not restore or build .NET projects for you: read those first.'
+    'which runs the build steps in the project and in its NuGet packages (the scan listed any it found), and can run code in ways no static check fully sees. ' +
+    'git-bouncer never calls a .NET build safe and does not restore or build it for you: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).'
 }
 
 /** The install command for npm, the one package manager the sandbox actually runs. Constant arguments only. */

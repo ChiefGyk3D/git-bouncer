@@ -20,6 +20,7 @@ import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
 import { decodeXml, decodeMsbuild, sniffEncoding } from '../xml.js'
+import { addDotnetFloor } from './dotnet-floor.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 // Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
@@ -565,6 +566,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
   const unreadable = []
   const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
+  // Any .NET build input: never PASS (dotnet-floor.js). A name check over this listing, so it doesn't
+  // depend on dotnet.js at all.
+  addDotnetFloor(findings, files, { root })
   // Committed files, by folded path: is the program an MSBuild <Exec> runs one the repo ships?
   const folded = new Set(files.map(f => foldPath(f)))
   const committed = p => folded.has(foldPath(p))

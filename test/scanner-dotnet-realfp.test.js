@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { Findings, COVERAGE_GAPS } from '../sandbox/scanner/findings.js'
 import { dotnetChecks } from '../sandbox/scanner/checks/dotnet.js'
 import { contentChecks } from '../sandbox/scanner/checks/content.js'
+import { ruleVerdicts, DOTNET_FLOOR_ID } from './helpers/dotnet-verdict.js'
 import { fixture, j } from './helpers/fixture.js'
 import { makeNupkg } from './helpers/zip.js'
 import { fakeNuget } from './helpers/fake-nuget.js'
@@ -24,9 +25,7 @@ async function scan(files, feed = {}) {
     const r = await dotnetChecks(fx.dir, f, { fetch: nuget.fetch })
     await r.cleanup()
     const findings = f.toJSON()
-    const sev = findings.map(x => x.severity)
-    const verdict = sev.includes('critical') || sev.includes('high') ? 'fail' : findings.some(x => COVERAGE_GAPS.has(x.id)) ? 'incomplete' : sev.includes('medium') ? 'warn' : 'pass'
-    return { verdict, findings }
+    return { ...ruleVerdicts(findings, Object.keys(files)), findings }
   } finally { await fx.cleanup() }
 }
 

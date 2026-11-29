@@ -32,6 +32,7 @@ import { openSync, fstatSync, readFileSync, readSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
+import { addDotnetFloor, isXcodeProjectFile } from './dotnet-floor.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
@@ -2187,8 +2188,10 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   const byKind = { project: [], imports: [], packagesConfig: [], lock: [], nugetConfig: [], globalJson: [], tools: [], rsp: [], solution: [] }
   for (const rel of files) {
     const base = path.posix.basename(foldPath(rel))
-    if (PROJECT_FILE.test(base)) byKind.project.push(rel)
-    else if (SOLUTION_FILE.test(base)) byKind.solution.push(rel)
+    if (PROJECT_FILE.test(base)) {
+      // Xcode's project.pbxproj (an OpenStep property list in every iOS and React Native repo) isn't one.
+      if (!(base.endsWith('.pbxproj') && isXcodeProjectFile(path.join(root, rel)))) byKind.project.push(rel)
+    } else if (SOLUTION_FILE.test(base)) byKind.solution.push(rel)
     else if (IMPORT_FILE.test(base)) byKind.imports.push(rel)
     else if (base === 'packages.config') byKind.packagesConfig.push(rel)
     else if (base === 'packages.lock.json') byKind.lock.push(rel)
@@ -2198,6 +2201,8 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     else if (base === 'directory.build.rsp') byKind.rsp.push(rel)
   }
   const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length > 0
+  // Never PASS a .NET repo (dotnet-floor.js): its own name check over this listing, plus `found`.
+  addDotnetFloor(findings, files, { root, found })
   // Not a .NET repo. (A walk that hit its cap here is already SCAN-TRUNCATED from the content checks,
   // which use the same budget.)
   if (!found && !byKind.nugetConfig.length && !byKind.imports.length && !byKind.globalJson.length && !byKind.rsp.length) {

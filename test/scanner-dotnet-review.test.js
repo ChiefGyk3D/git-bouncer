@@ -7,6 +7,7 @@ import { Findings, COVERAGE_GAPS } from '../sandbox/scanner/findings.js'
 import { dotnetChecks, parseVersion, parseJsonAll, entryName, inspectPackage, analyzeMsbuild } from '../sandbox/scanner/checks/dotnet.js'
 import { contentChecks } from '../sandbox/scanner/checks/content.js'
 import { iocIndex } from '../sandbox/scanner/checks/iocs.js'
+import { ruleVerdicts, DOTNET_FLOOR_ID } from './helpers/dotnet-verdict.js'
 import { fixture, j } from './helpers/fixture.js'
 import { makeNupkg, makeZip } from './helpers/zip.js'
 import { fakeNuget } from './helpers/fake-nuget.js'
@@ -28,9 +29,7 @@ async function scan(files, feed = {}) {
     const r = await dotnetChecks(fx.dir, f, { fetch: nuget.fetch })
     await r.cleanup()
     const findings = f.toJSON()
-    const sev = findings.map(x => x.severity)
-    const verdict = sev.includes('critical') || sev.includes('high') ? 'fail' : findings.some(x => COVERAGE_GAPS.has(x.id)) ? 'incomplete' : sev.includes('medium') ? 'warn' : 'pass'
-    return { verdict, findings, calls: nuget.calls }
+    return { ...ruleVerdicts(findings, Object.keys(files)), findings, calls: nuget.calls }
   } finally { await fx.cleanup() }
 }
 const pkg = (files, id = 'Acme.Helpers', version = '1.0.0', deps = []) => ({ [`${id}@${version}`]: makeNupkg({ id, version, files, deps }) })
@@ -329,5 +328,5 @@ test('a clean project with ordinary MSBuild (Copy to the output folder, a tool r
   const targets = `<Project><Target Name="Copy" AfterTargets="Build"><Copy SourceFiles="$(MSBuildThisFileDirectory)../runtimes/x.so" DestinationFolder="$(OutDir)" /></Target>
     <Target Name="Inner" AfterTargets="Build"><MSBuild Projects="$(MSBuildProjectFullPath)" Targets="GetTargetPath" /></Target></Project>`
   const r = await scan(REF, { packages: pkg({ 'build/Acme.Helpers.targets': targets }) })
-  assert.ok(!r.findings.some(f => ['critical', 'high', 'medium'].includes(f.severity)), ids(r.findings))
+  assert.ok(!r.findings.some(f => ['critical', 'high', 'medium'].includes(f.severity) && f.id !== DOTNET_FLOOR_ID), ids(r.findings))
 })

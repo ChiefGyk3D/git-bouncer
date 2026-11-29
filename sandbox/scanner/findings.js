@@ -11,13 +11,18 @@
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
 
+// git-bouncer never calls a .NET build safe (checks/dotnet-floor.js): this gap is on every .NET repo.
+export const DOTNET_FLOOR_ID = 'DOTNET-BUILD-UNVERIFIED'
+
 // Findings that mean "a check didn't run to the end". The host makes the result INCOMPLETE when any of
 // these is present (src/commands/check.js imports this list), so the report caps below never drop one.
 export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
   'DEP-INSTALL-FAILED', 'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE',
   'ID-IOC-UNAVAILABLE', 'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT',
   'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',
-  'DEP-NUGET-UNRESOLVED', 'DEP-NUGET-MISSING', 'DEP-NUGET-INCOMPLETE'])
+  'DEP-NUGET-UNRESOLVED', 'DEP-NUGET-MISSING', 'DEP-NUGET-INCOMPLETE',
+  // Not a check that stopped early: git-bouncer never calls a .NET build safe (checks/dotnet-floor.js).
+  'DOTNET-BUILD-UNVERIFIED'])
 
 const LIMITS = { title: 200, detail: 1500, evidence: 240, file: 400 }
 const MAX_FINDINGS = 400
@@ -43,6 +48,9 @@ export class Findings {
    * @param {{id: string, severity: string, title: string, detail?: string, file?: string,
    *          line?: number, evidence?: string}} f
    */
+  /** Has a finding with this ID been kept? */
+  has(id) { return (this.perRule.get(id) || []).length > 0 }
+
   add(f) {
     if (!SEVERITIES.includes(f.severity)) throw new Error(`bad severity ${f.severity} for ${f.id}`)
     const item = {

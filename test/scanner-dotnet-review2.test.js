@@ -10,6 +10,7 @@ import { dotnetChecks, explainExpansion, analyzeMsbuild } from '../sandbox/scann
 import { contentChecks } from '../sandbox/scanner/checks/content.js'
 import { decodeMsbuild, parseXml } from '../sandbox/scanner/xml.js'
 import { openZip } from '../sandbox/scanner/zip.js'
+import { ruleVerdicts, DOTNET_FLOOR_ID } from './helpers/dotnet-verdict.js'
 import { fixture, j } from './helpers/fixture.js'
 import { makeNupkg, makeZip } from './helpers/zip.js'
 import { fakeNuget } from './helpers/fake-nuget.js'
@@ -31,13 +32,10 @@ async function scan(files, feed = {}) {
     const r = await dotnetChecks(fx.dir, f, { fetch: nuget.fetch })
     await r.cleanup()
     const findings = f.toJSON()
-    const sev = findings.map(x => x.severity)
-    const gap = findings.some(x => COVERAGE_GAPS.has(x.id))
-    const verdict = sev.includes('critical') || sev.includes('high') ? 'fail' : gap ? 'incomplete' : sev.includes('medium') ? 'warn' : 'pass'
-    return { verdict, findings, result: r, calls: nuget.calls }
+    return { ...ruleVerdicts(findings, Object.keys(files)), findings, result: r, calls: nuget.calls }
   } finally { await fx.cleanup() }
 }
-const gaps = r => r.findings.filter(f => COVERAGE_GAPS.has(f.id)).map(f => f.detail).join('\n')
+const gaps = r => r.findings.filter(f => COVERAGE_GAPS.has(f.id) && f.id !== DOTNET_FLOOR_ID).map(f => f.detail).join('\n')
 
 // --- C1: the declared encoding -----------------------------------------------------------------------
 

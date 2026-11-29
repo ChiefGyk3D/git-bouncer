@@ -9,6 +9,7 @@ import {
 } from '../sandbox/scanner/checks/dotnet.js'
 import { parseXml } from '../sandbox/scanner/xml.js'
 import { nugetContentHash } from '../sandbox/scanner/zip.js'
+import { DOTNET_FLOOR_ID } from './helpers/dotnet-verdict.js'
 import { fixture, j } from './helpers/fixture.js'
 import { makeNupkg, makeZip } from './helpers/zip.js'
 import { fakeNuget } from './helpers/fake-nuget.js'
@@ -145,8 +146,9 @@ test('a realistic clean project (central package management, SourceLink, xunit, 
     packages: { 'Microsoft.SourceLink.GitHub@8.0.0': sourceLink, 'Microsoft.Build.Tasks.Git@8.0.0': gitTasks, 'xunit@2.9.2': xunit, 'xunit.analyzers@1.16.0': xunitAnalyzers, 'StyleCop.Analyzers@1.1.118': stylecop, 'Newtonsoft.Json@13.0.3': json },
     verified: ['Microsoft.SourceLink.GitHub', 'Microsoft.Build.Tasks.Git', 'xunit', 'xunit.analyzers', 'Newtonsoft.Json'],
   })
+  // Only the never-PASS floor: git-bouncer doesn't call any .NET build safe.
   const serious = r.findings.filter(f => ['critical', 'high', 'medium'].includes(f.severity))
-  assert.deepEqual(ids(serious), [])
+  assert.deepEqual(ids(serious), [`${DOTNET_FLOOR_ID}:medium`])
   const known = r.findings.find(f => f.id === 'DEP-NUGET-KNOWN-HOOKS')
   assert.ok(known && /SourceLink/.test(known.evidence) && /StyleCop/.test(known.evidence), ids(r.findings))
   assert.ok(!r.calls.some(u => /not\.used/i.test(u)), 'commented-out references are not fetched')
