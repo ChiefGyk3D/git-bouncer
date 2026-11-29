@@ -26,18 +26,15 @@ jobs:
       checks: read # read the check runs of the tagged commit (the CI gate below)
     steps:
       # The tagged commit must have passed the same checks RELEASING.md requires of main. The names below
-      # are the job names from ci.yml, zizmor.yml and codeql.yml; renaming a job there means updating this list.
+      # are "CI green" (the aggregate job in ci.yml) and the zizmor and CodeQL jobs, which live in their own
+      # workflows; renaming any of them means updating this list.
       - name: Tagged commit must have passed CI
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
           REQUIRED_CHECKS: >-
-            ["test (ubuntu-latest, node 22)","test (ubuntu-latest, node 24)",
-            "test (macos-latest, node 22)","test (macos-latest, node 24)",
-            "test (windows-latest, node 22)","test (windows-latest, node 24)",
-            "sandbox (docker)","sandbox (podman)","hygiene","zizmor",
-            "analyze (javascript-typescript)","analyze (actions)"]
+            ["CI green","zizmor","analyze (javascript-typescript)","analyze (actions)"]
         run: |
           # Poll (max 40 x 30 s = 20 min) in case the checks are still finishing. Fail at once on a bad result.
           for attempt in $(seq 1 40); do

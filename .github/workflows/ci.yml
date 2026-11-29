@@ -81,3 +81,20 @@ jobs:
 
       - name: No merge conflict markers
         run: "! git grep -nE '^(<{7}|>{7}) ' -- ."
+
+  # The one name the release workflow (and branch protection) needs to watch. Runs even when a job
+  # above failed or was skipped, and fails unless every job it needs succeeded.
+  ci-green:
+    name: CI green
+    if: always()
+    needs: [test, sandbox, hygiene]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Every CI job must have succeeded
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $NEEDS_RESULTS; do
+            test "$r" = "success" || { echo "A CI job finished with result: $r"; exit 1; }
+          done
