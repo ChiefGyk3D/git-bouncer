@@ -17,7 +17,7 @@ import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
-import { DOTNET_FLOOR_ID } from '../sandbox/scanner/findings.js'
+import { DOTNET_FLOOR_ID, CARGO_FLOOR_ID } from '../sandbox/scanner/findings.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
 // path, no fsmonitor, no aliases), plus explicit hardening on every command.
@@ -244,6 +244,17 @@ export function dotnetHandoffNote(pm, findings = []) {
     'git-bouncer never calls a .NET build safe and does not restore or build it for you: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).'
 }
 
+/**
+ * Cargo (issue #36): a build.rs or proc-macro crate runs on `cargo build`/`cargo check` and in rust-analyzer when
+ * an IDE opens the folder. git-bouncer never builds it.
+ * @returns {string|null}
+ */
+export function cargoHandoffNote(findings = []) {
+  if (!Array.isArray(findings) || !findings.some(f => f?.id === CARGO_FLOOR_ID)) return null
+  return 'This Rust project has a build script (build.rs) or a procedural-macro crate. `cargo build`, `cargo check` and rust-analyzer (which runs when an IDE such as VS Code or RustRover opens the folder) run that code, ' +
+    'and the build scripts of its crates.io dependencies too, which git-bouncer does not analyse. Do not open the folder in an IDE on this machine, and do not build it here: use a throwaway environment (a VM, container or Codespace with no credentials).'
+}
+
 /** Submodules weren't fetched or checked: bringing them in brings in unchecked code (1.1.0 release audit, L5). */
 export function submoduleHandoffNote(findings) {
   if (!Array.isArray(findings) || !findings.some(f => f?.id === 'GIT-SUBMODULES')) return null
@@ -392,6 +403,8 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     const pm = report.packageManager
     const dotnet = dotnetHandoffNote(pm, findings)
     if (dotnet) out.note(dotnet)
+    const cargo = cargoHandoffNote(findings)
+    if (cargo) out.note(cargo)
     const sub = submoduleHandoffNote(findings)
     if (sub) out.note(sub)
     if (pm && pm.kind === 'dotnet') return { dest, installed: false, ignoreScripts: null, manual: null }
