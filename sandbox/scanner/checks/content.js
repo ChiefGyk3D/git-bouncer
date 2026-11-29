@@ -183,6 +183,13 @@ export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMet
 // Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
 export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
 
+/** MSBUILD-EXEC's severity from a build file's raw text (dotnet.js raises it when expansion shows more). */
+export function msbuildExecSeverity(text) {
+  const dl = /(DownloadFile|Invoke-WebRequest|curl|wget)/i.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
+  const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
+  return { severity: dl || localBinary ? 'high' : 'medium', localBinary }
+}
+
 export function urlToProgram(text) {
   for (const tok of String(text).split(/["'<\s]+/)) {
     const m = /https?:\/\//i.exec(tok)
@@ -420,10 +427,9 @@ function patternChecks(rel, text, ext, base, kind, findings) {
 
   // MSBuild runs targets on every build (the fake .NET take-home tests).
   if (coversMsbuild(base, text) && /<\s*(Exec|UsingTask)\b/i.test(text)) {
-    const dl = /(DownloadFile|Invoke-WebRequest|curl|wget)/i.test(text) || urlToProgram(text) || MSBUILD_LOLBIN.test(text)
-    const localBinary = /<\s*Exec\b[^>]{0,400}?Command\s*=\s*"[^"]{0,400}?\.(dll|exe)\b/i.test(text)
+    const { severity, localBinary } = msbuildExecSeverity(text)
     findings.add({
-      id: 'MSBUILD-EXEC', severity: dl || localBinary ? 'high' : 'medium', file: rel,
+      id: 'MSBUILD-EXEC', severity, file: rel,
       evidence: (text.match(/<\s*(Exec|UsingTask)\b[^>]{0,160}/i) || [''])[0],
       title: localBinary ? 'Build file runs a committed program on every build' : 'Build file runs commands or loads custom tasks',
       detail: 'MSBuild <Exec> and <UsingTask> run during `dotnet build`, and in the design-time builds Visual Studio, Rider and VS Code\'s C# Dev Kit run as soon as the project is opened. The fake .NET take-home repos ran a DLL after every build this way.',

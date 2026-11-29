@@ -33,7 +33,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
-import { coversMsbuild, nugetRefNames, urlToProgram, MSBUILD_LOLBIN } from './content.js'
+import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
 import { openZip, nugetContentHash, ZipError } from '../zip.js'
 import { decodeXml, parseXml, descendants, attr, attrAll, innerText, flatText } from '../xml.js'
@@ -928,8 +928,17 @@ function repoFindings(world, a, findings) {
         detail: 'On Windows, MSBuild opens UNC and WebDAV paths (\\\\server\\share\\x.targets) like local files, so this build runs code from another machine that this check can\'t see. Opening the share can also send your Windows credentials (an NTLM hash) to that server.' })
     }
     // Files content.js doesn't read as MSBuild (a .cfg or .tasks file pulled in by an Import) get MSBUILD-EXEC here.
-    if (!coversMsbuild(path.posix.basename(foldPath(rel)), doc.text)) {
-      const run = steps.filter(s => ['exec', 'task', 'inline', 'unparsed', 'msbuild'].includes(s.kind))
+    const run = steps.filter(s => ['exec', 'task', 'inline', 'unparsed', 'msbuild'].includes(s.kind))
+    if (coversMsbuild(path.posix.basename(foldPath(rel)), doc.text)) {
+      // content.js judged this file on its raw text. When decoding references (-&#101;nc) or expanding
+      // properties ($(T) is a committed DLL) shows a download, a LOLBin or a program, say so (review M3).
+      const execs = run.filter(s => s.kind === 'exec' && (s.dangerous || s.exe))
+      if (execs.length && msbuildExecSeverity(doc.text).severity !== 'high') {
+        findings.add({ id: 'MSBUILD-EXEC', severity: 'high', file: rel, evidence: execs[0].evidence,
+          title: 'Build file runs a program, a download or a LOLBin once its properties and escapes are worked out',
+          detail: 'Read as MSBuild reads it (character references decoded, $(Properties) expanded), this <Exec> downloads, uses encoded PowerShell or a LOLBin, or runs a DLL/EXE, on every `dotnet build` and in the design-time builds an IDE runs when the project is opened.' })
+      }
+    } else {
       if (run.length) {
         findings.add({ id: 'MSBUILD-EXEC', severity: severe(run) ? 'high' : 'medium', file: rel, evidence: run[0].evidence,
           title: 'A file imported into the build runs commands or loads custom tasks',
