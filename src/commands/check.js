@@ -267,10 +267,13 @@ export async function check(cmd, deps) {
   } finally {
     for (const s of signals) process.removeListener(s, onSignal)
     await cleanup()
-    if (session && keep && runtime && !json) {
-      out.note(runtime.name === 'codespace'
-        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
-        : `Sandbox kept: ${session.name}`)
+    // Said on stderr in --json mode too, so a kept sandbox is never a surprise.
+    if (session && keep && runtime) {
+      out.note(runtime.name !== 'codespace'
+        ? `Sandbox kept: ${session.name}`
+        : session.name
+          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
+          : `A Codespace may have been left behind while it was being created: look for "${session.displayName}" in \`gh codespace list\` and delete it with \`gh codespace delete\`. It is deleted automatically within about an hour and ten minutes.`)
     }
   }
 }
