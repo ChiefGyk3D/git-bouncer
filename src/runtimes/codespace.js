@@ -257,7 +257,8 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
       session.name = name
       try {
         if (await headSha().catch(() => null) !== checked) {
-          throw new Error(`git-bouncer's sandbox config (${SANDBOX_REPO}, branch ${branch}) changed while the Codespace was being created, so it was not used. Run the check again.`)
+          // Deleted even with --keep: nobody should look around in a VM built from a config that wasn't checked.
+          throw Object.assign(new Error(`git-bouncer's sandbox config (${SANDBOX_REPO}, branch ${branch}) changed while the Codespace was being created, so it was not used. Run the check again.`), { discardSandbox: true })
         }
         await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })

@@ -178,6 +178,7 @@ export async function check(cmd, deps) {
       // The sandbox couldn't start or run (a Codespace that never came up, a cloud build that failed to
       // queue): nothing was checked, so this is an error, said plainly, never an internal crash.
       const why = clean(String(e?.message ?? e), { max: 300 })
+      if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
       if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)

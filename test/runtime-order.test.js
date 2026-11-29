@@ -82,3 +82,18 @@ test('--keep says what was kept, in --json mode too, and never prints a Codespac
     }
   }
 })
+
+test('a sandbox the runtime says must not be used is removed even with --keep', async () => {
+  const log = []
+  const bad = { name: 'codespace', describe: () => 'codespace', available: async () => ({ ok: true }),
+    scan: async ({ onSession }) => { const session = { name: 'moved-xyz' }; onSession(session); throw Object.assign(new Error('config changed while it was being created'), { discardSandbox: true, session }) },
+    readFile: async () => null, destroy: async s => { log.push(`destroy ${s.name}`) } }
+  const err = sink()
+  const code = await main(['scan', 'owner/repo', '--no-snyk', '--keep', '--runtime', 'codespace'], {
+    stdout: sink(), stderr: err, prompter: { interactive: true, confirm: async () => false }, idCheck,
+    detectLocal: async () => ({ runtime: null, reasons: [] }), createCodespace: () => bad, cloud: {},
+  })
+  assert.equal(code, EXIT.ERROR)
+  assert.deepEqual(log, ['destroy moved-xyz'])
+  assert.doesNotMatch(err.text, /Codespace kept/)
+})
