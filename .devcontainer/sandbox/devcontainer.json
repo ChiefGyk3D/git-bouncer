@@ -1,0 +1,17 @@
+// The sandbox Codespace used by `bouncer --runtime codespace` (and automatically when there's no
+// local Docker or Podman). The Codespace is created from THIS repository with THIS file, never from
+// the repo being checked: a suspect repo's own devcontainer.json could run commands at creation time,
+// with a GitHub token present.
+//
+// Deliberately boring: a small dev container image with Node 24, git and curl (all the scanner needs),
+// pinned by digest, plus one feature, the SSH server that `gh codespace ssh` needs (from the same
+// devcontainers project, pinned by digest). No other features, no lifecycle commands
+// (postCreateCommand etc.), mounts, secrets, ports or extensions. (The much larger universal image, which
+// has an SSH server built in, took over five minutes to start.)
+{
+  "name": "git-bouncer sandbox",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm@sha256:3c8ce4987c62687416c86d803e2bef2a193ed25b370ed4378992c3b154dd65d5",
+  "features": {
+    "ghcr.io/devcontainers/features/sshd@sha256:f5251b8e4325f68f7280973c6cd65daff414449c66f240621502d4e8e74eb7ee": {}
+  }
+}

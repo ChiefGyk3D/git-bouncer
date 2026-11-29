@@ -40,7 +40,7 @@ Every check, with its severity and a plain-language explanation: [docs/checks.md
 
 - **Podman** works with the same command: free, open source, no account. If you have neither, git-bouncer offers to install Podman (or Docker Desktop), one yes per step.
 - **Your own cloud:** `--runtime gcp` (Cloud Build) or `--runtime aws` (CodeBuild), with `--dry-run` to see exactly what it would run. These cost money and aren't live-tested by the maintainer; see [docs/cloud.md](docs/cloud.md) for setup and what to check. Issues and PRs for other providers are welcome.
-- **GitHub Codespaces:** coming in [#23](https://github.com/ylove/git-bouncer/pull/23).
+- **GitHub Codespaces:** if `gh` is signed in (with the `codespace` scope: `gh auth refresh -h github.com -s codespace`), git-bouncer offers to run the check in a throwaway Codespace instead, or use `--runtime codespace`. It uses your account's Codespaces allowance and asks first; the Codespace is created from git-bouncer's own pinned config, never from the repo being checked, and deleted afterwards. See [docs/codespaces.md](docs/codespaces.md).
 
 ## More ways to use it
 

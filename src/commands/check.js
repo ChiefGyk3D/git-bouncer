@@ -3,6 +3,7 @@
 import { randomBytes } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { detectContainerRuntime, createContainerRuntime, SANDBOX_DIR } from '../runtimes/container.js'
+import { createCodespaceRuntime } from '../runtimes/codespace.js'
 import { createGcpRuntime } from '../runtimes/gcp.js'
 import { createAwsRuntime } from '../runtimes/aws.js'
 import { offerInstall } from '../runtimes/install-offer.js'
@@ -47,28 +48,40 @@ const CLOUD = { gcp: createGcpRuntime, aws: createAwsRuntime }
 async function pickRuntime(options, deps) {
   if (deps.runtime) return { runtime: deps.runtime, reasons: [] }
   const explicit = options.runtime
-  if (explicit === 'docker' || explicit === 'podman') {
-    const rt = createContainerRuntime(explicit, { onLog: deps.onLog })
+  if (explicit === 'docker' || explicit === 'podman' || explicit === 'codespace') {
+    const rt = explicit === 'codespace' ? (deps.createCodespace ?? createCodespaceRuntime)({ onLog: deps.onLog }) : createContainerRuntime(explicit, { onLog: deps.onLog })
     const a = await rt.available()
-    return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [a.reason] }
+    return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [explicit === 'codespace' ? `Codespaces: ${a.reason}` : a.reason] }
   }
-  if (CLOUD[explicit]) {
-    const rt = CLOUD[explicit]({ onLog: deps.onLog })
+  const cloud = deps.cloud ?? CLOUD
+  if (cloud[explicit]) {
+    const rt = cloud[explicit]({ onLog: deps.onLog })
     const a = await rt.available()
     return a.ok ? { runtime: rt, reasons: [] } : { runtime: null, reasons: [`${explicit}: ${a.reason}`] }
   }
   if (explicit) return { runtime: null, reasons: [`the ${explicit} runtime is not available in this version yet`] }
-  const local = await detectContainerRuntime({ onLog: deps.onLog })
+  const local = await (deps.detectLocal ?? detectContainerRuntime)({ onLog: deps.onLog })
   if (local.runtime) return local
-  // No local engine. A signed-in cloud CLI is offered next, but only with a yes (it costs money).
-  for (const [name, make] of Object.entries(CLOUD)) {
+  // No local engine. Each fallback runs on the user's own account, so each is offered only with a yes,
+  // and the default answer is no: first a throwaway GitHub Codespace (it uses the account's Codespaces
+  // allowance), then a signed-in cloud CLI (it costs money).
+  const reasons = [...(local.reasons ?? [])]
+  const cs = (deps.createCodespace ?? createCodespaceRuntime)({ onLog: deps.onLog })
+  const csa = await cs.available().catch(e => ({ ok: false, reason: String(e?.message ?? e) }))
+  if (csa.ok) {
+    if (await deps.prompter.confirm('No Docker or Podman here, but you\'re signed in to GitHub. Check the repo in a throwaway GitHub Codespace instead? It uses your account\'s Codespaces allowance (which can cost money once the free monthly amount is used up), and the Codespace is deleted afterwards.', { defaultYes: false, safeAnswer: false })) {
+      return { runtime: cs, reasons: [] }
+    }
+    reasons.push('Codespaces: declined')
+  } else reasons.push(`Codespaces: ${csa.reason}`)
+  for (const [name, make] of Object.entries(cloud)) {
     const rt = make({ onLog: deps.onLog })
     const a = await rt.available().catch(() => ({ ok: false }))
     if (a.ok && await deps.prompter.confirm(`No Docker or Podman here, but you're signed in to ${name === 'gcp' ? 'Google Cloud' : 'AWS'}. Run the check there instead? It runs a build in your account, which may cost money.`, { defaultYes: false, safeAnswer: false })) {
       return { runtime: rt, reasons: [] }
     }
   }
-  return local
+  return { runtime: null, reasons }
 }
 
 /** Print exactly what a cloud runtime would run, without running anything. */
@@ -158,11 +171,17 @@ export async function check(cmd, deps) {
     const nonce = randomBytes(16).toString('hex')
     let result
     try {
-      // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it.
+      // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it, and
+      // the cleanup below never depends on the error object.
       result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, sandboxDir: SANDBOX_DIR, onSession: s => { session = s } })
-    } finally {
-      // onSession already registered the sandbox before it started, so cleanup never depends on the
-      // error object. (Reading the session from a caught exception was redundant; Snyk Code flagged it.)
+    } catch (e) {
+      // The sandbox couldn't start or run (a Codespace that never came up, a cloud build that failed to
+      // queue): nothing was checked, so this is an error, said plainly, never an internal crash.
+      const why = clean(String(e?.message ?? e), { max: 300 })
+      out.note(`The sandbox could not run: ${why}`)
+      if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
+      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
+      return EXIT.ERROR
     }
     session = result.session
     const { report, complete, problems } = extractReport(result.reportText, nonce)
@@ -215,8 +234,9 @@ export async function check(cmd, deps) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
     if (v.verdict === 'fail' || (v.verdict === 'incomplete' && !(report && report.status === 'ok'))) {
-      // A cloud build is already gone when it finishes; only a local sandbox can be kept to look around.
-      const del = CLOUD[runtime.name] ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
+      // A cloud build is already gone when it finishes, and a Codespace left running uses the account's
+      // allowance; only a local sandbox is offered to be kept for looking around (--keep still keeps any).
+      const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
         out.note(`Kept. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
@@ -241,6 +261,10 @@ export async function check(cmd, deps) {
   } finally {
     for (const s of signals) process.removeListener(s, onSignal)
     await cleanup()
-    if (session && keep && runtime && !json) out.note(`Sandbox kept: ${session.name}`)
+    if (session && keep && runtime && !json) {
+      out.note(runtime.name === 'codespace'
+        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
+        : `Sandbox kept: ${session.name}`)
+    }
   }
 }
