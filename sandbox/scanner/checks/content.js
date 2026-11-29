@@ -104,11 +104,32 @@ function executableKind(buf, ext) {
 const isLfsPointer = text => text.startsWith('version https://git-lfs.github.com/spec/v1')
 
 /**
- * Decode bytes as text the way .NET's XmlReader (and so MSBuild and NuGet) would: UTF-8/16/32 byte-order
- * marks, BOM-less UTF-16/32 recognized by a leading "<", an XML encoding declaration, else UTF-8.
- * (A UTF-32 file used to be read as UTF-16 and hid everything in it: .NET review finding C6.)
+ * Decode bytes as text the way the tools that read most files do (1.0.1's reading): a UTF-8/16/32 byte-order
+ * mark, else UTF-8. An XML declaration is just text to an AI agent, a shell or a Markdown renderer, so it can't
+ * change what this file says (1.1.0 release audit: `<?xml encoding="windows-1252"?>` hid Unicode tag
+ * smuggling in CLAUDE.md). MSBuild reads its files this way too.
  */
-export const decode = buf => decodeXml(buf).text
+export const decode = buf => decodeMsbuild(buf).text
+
+// Files read by an XML reader that honours the encoding declaration (and BOM-less UTF-16/32): NuGet's
+// .nuspec and config files, .NET's .config/.resx/.xaml, XML documents and stylesheets, WiX and VSIX
+// manifests, SVG. MSBuild files are not here: MSBuild ignores the declaration (isMsbuildName).
+const XML_DECLARED_EXT = new Set(['nuspec', 'config', 'resx', 'resw', 'xaml', 'xml', 'xsl', 'xslt', 'xsd', 'svg', 'wxs', 'wxi', 'wxl', 'vsixmanifest', 'appxmanifest', 'manifest'])
+
+/**
+ * The text a file's consumer sees, and (for files an XML reader decodes by their declaration) the plain
+ * BOM-or-UTF-8 reading as well when it differs: the checks run on both and keep the worse result, so a
+ * declaration can't hide anything from either reader.
+ * @returns {{text: string, alt: string|null, wide: boolean}}
+ */
+export function textsOf(base, buf) {
+  const plain = decodeMsbuild(buf)
+  const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : ''
+  const msbuild = isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(plain.text))
+  if (msbuild || !XML_DECLARED_EXT.has(ext)) return { text: plain.text, alt: null, wide: /^utf-(16|32)/.test(plain.encoding) }
+  const x = decodeXml(buf)
+  return { text: x.text, alt: x.text === plain.text ? null : plain.text, wide: /^utf-(16|32)/.test(sniffEncoding(buf) ?? plain.encoding) }
+}
 
 // --- text patterns -----------------------------------------------------------------------
 
@@ -568,6 +589,26 @@ async function listFiles(root, findings, maxEntries, unreadable) {
 }
 
 /**
+ * Run `checks` on two readings of one file and keep, rule by rule, the findings of whichever reading is
+ * worse (more severe, then more findings), so neither reading can hide what the other shows.
+ */
+function worseOf(a, b, checks) {
+  const collect = t => { const items = []; checks(t, { add: f => items.push(f) }); return items }
+  const fa = collect(a)
+  const fb = collect(b)
+  const rank = list => list.reduce((m, f) => Math.min(m, SEVERITY_RANK.indexOf(f.severity)), SEVERITY_RANK.length)
+  const out = []
+  for (const id of new Set([...fa, ...fb].map(f => f.id))) {
+    const xa = fa.filter(f => f.id === id)
+    const xb = fb.filter(f => f.id === id)
+    const pick = rank(xb) < rank(xa) || (rank(xb) === rank(xa) && xb.length > xa.length) ? xb : xa
+    for (const f of pick) out.push(f)
+  }
+  return out
+}
+const SEVERITY_RANK = ['critical', 'high', 'medium', 'low', 'info']
+
+/**
  * Walk the repo and run every content check.
  * @param {{maxEntries?: number}} [opts]  a smaller listing limit, for tests
  * @returns {{files:number, bytes:number, scanned:number, skippedLarge:number, duplicates:number, truncated:boolean}}
@@ -637,7 +678,8 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     stats.bytes += buf.length
     stats.scanned++
 
-    const wide = /^utf-(16|32)/.test(sniffEncoding(buf) ?? '') // UTF-16/32 text is full of NUL bytes
+    const texts = textsOf(base, buf)
+    const wide = texts.wide // UTF-16/32 text (as this file's reader decodes it) is full of NUL bytes
     const binary = !wide && buf.subarray(0, 8000).includes(0)
     if (binary && binaryChecks(rel, buf, ext, findings)) continue
     const head = buf.toString('latin1', 0, 80)
@@ -661,9 +703,10 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
     // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
     if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
-    // MSBuild reads its files as UTF-8 unless they start with a byte-order mark, whatever their XML
-    // declaration says; read them the same way (1.1.0 review round 2, C1).
-    const text = isMsbuildName(base) || (ext === 'xml' && /<Project[\s>]/.test(decodeMsbuild(buf).text)) ? decodeMsbuild(buf).text : decode(buf)
+    // Each file is read the way its consumer reads it (textsOf): MSBuild, AI agents, shells and most tools
+    // by byte-order mark or else as UTF-8, whatever an XML declaration says (1.1.0 review round 2, C1, and the
+    // release audit); XML readers by their declaration, checked under both readings.
+    const text = texts.text
     if (isLfsPointer(text)) {
       lfs++
       if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
@@ -672,15 +715,19 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       }
       continue
     }
-    for (const hit of matchIocStrings(text, ioc)) {
-      findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(text, hit.index), evidence: `${hit.kind}: ${hit.needle}`,
-        title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
-        detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
+    const textChecks = (t, out) => {
+      for (const hit of matchIocStrings(t, ioc)) {
+        out.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(t, hit.index), evidence: `${hit.kind}: ${hit.needle}`,
+          title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
+          detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
+      }
+      // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
+      // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
+      unicodeChecks(rel, t, kind, out)
+      patternChecks(rel, t, ext, base, kind, out, committed)
     }
-    // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
-    // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
-    unicodeChecks(rel, text, kind, findings)
-    patternChecks(rel, text, ext, base, kind, findings, committed)
+    if (texts.alt === null) textChecks(text, findings)
+    else for (const f of worseOf(text, texts.alt, textChecks)) findings.add(f)
   }
   if (lfs) {
     findings.add({ id: 'LFS-POINTERS', severity: 'info', title: `${lfs} file(s) are stored in Git LFS`,
