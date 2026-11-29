@@ -13,7 +13,7 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
-import { COVERAGE_GAPS, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
+import { COVERAGE_GAPS, DOTNET_FLOOR_ID, CARGO_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
 // COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
@@ -186,6 +186,11 @@ export async function check(cmd, deps) {
     }
     session = result.session
     const { report, complete, problems } = extractReport(result.reportText, nonce)
+    // A report can be recovered from a sandbox that timed out or exited nonzero, so a run that did not end
+    // cleanly is never a clean verdict. Cloud runtimes return neither field (they track report completeness
+    // themselves), so only a reported timeout or a numeric nonzero exit code counts here.
+    if (result.timedOut === true) problems.push('the sandbox timed out before it finished')
+    else if (typeof result.exitCode === 'number' && result.exitCode !== 0) problems.push(`the sandbox exited with code ${result.exitCode}`)
     if (report) all.push(...report.findings)
     for (const p of problems) {
       all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: p })
@@ -220,11 +225,13 @@ export async function check(cmd, deps) {
     else out.note('nothing suspicious found')
     const gaps = all.filter(f => COVERAGE_GAPS.has(f.id))
     const v = computeVerdict(all, { complete: complete && id.complete !== false && gaps.length === 0 })
-    // Incomplete only because it's a .NET repo (git-bouncer never calls a .NET build safe): said as that,
-    // not as a pat-down that didn't finish.
-    const dotnetOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => g.id === DOTNET_FLOOR_ID)
-    const otherWarnings = all.some(f => f.severity === 'medium' && f.id !== DOTNET_FLOOR_ID)
-    out.verdict(v.verdict, v.counts, { dotnet: dotnetOnly ? (otherWarnings ? 'warnings' : 'clean') : false })
+    // Incomplete only because it's a .NET repo or a Cargo repo with a build script or proc macro (git-bouncer
+    // never calls those builds safe): said as that, not as a pat-down that didn't finish.
+    const FLOORS = [DOTNET_FLOOR_ID, CARGO_FLOOR_ID]
+    const dotnetOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => FLOORS.includes(g.id))
+    const otherWarnings = all.some(f => f.severity === 'medium' && !FLOORS.includes(f.id))
+    const floorLabel = gaps.some(g => g.id === DOTNET_FLOOR_ID) ? (gaps.some(g => g.id === CARGO_FLOOR_ID) ? '.NET or Rust' : '.NET') : 'Rust'
+    out.verdict(v.verdict, v.counts, { dotnet: dotnetOnly ? (otherWarnings ? 'warnings' : 'clean') : false, label: floorLabel })
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
@@ -236,7 +243,7 @@ export async function check(cmd, deps) {
     // 4. Clone: ask before anything touches this machine.
     out.line()
     if (dotnetOnly && report && report.status === 'ok') {
-      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
+      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a ${floorLabel} project, git-bouncer doesn't call it safe to build: ${floorLabel === '.NET' ? 'build and open it' : 'build it, and open the folder in an IDE,'} only in a throwaway environment (a VM, container or Codespace with no credentials).`)
     } else if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }

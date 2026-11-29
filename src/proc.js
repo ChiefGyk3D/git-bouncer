@@ -9,6 +9,29 @@ import { stat, access, constants } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
+const KILL_GRACE_MS = 500
+
+/**
+ * Windows: kill the child's whole tree with the system's own taskkill, started by absolute path and
+ * from the System32 folder, so a taskkill.exe planted in the current folder (which can be the
+ * scanned repo) or on PATH is never run. Exported with injectable spawn/env for the test.
+ */
+export function killWindowsTree(child, { spawnFn = spawn, env = process.env } = {}) {
+  const system32 = path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32')
+  try {
+    // Argument array, no shell. /T kills the whole tree, /F forces it.
+    spawnFn(path.win32.join(system32, 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { cwd: system32, shell: false, windowsHide: true, stdio: 'ignore' })
+      .on('error', () => child.kill('SIGKILL'))
+  } catch { child.kill('SIGKILL') }
+}
+
+/** Kill the child and, when it leads its own group (POSIX) or on Windows, everything it started. */
+function killTree(child, inherit) {
+  if (process.platform === 'win32') { killWindowsTree(child); return }
+  if (!inherit) { try { process.kill(-child.pid, 'SIGKILL'); return } catch { /* fall through */ } }
+  child.kill('SIGKILL')
+}
+
 /**
  * @param {string} cmd
  * @param {string[]} args
@@ -24,14 +47,26 @@ export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, in
     let stderr = ''
     let truncated = false
     let timedOut = false
+    let settled = false
     let child
+    const finish = result => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); resolve(result) }
+    let timer
+    let grace
     try {
-      child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true, stdio: inherit ? 'inherit' : ['pipe', 'pipe', 'pipe'] })
+      // Captured runs on POSIX lead their own process group, so a timeout can kill everything the
+      // command started, not just the top process. Not when inherit is set: a child in a background
+      // group can't read the terminal and would no longer get Ctrl-C (the user's own interrupt).
+      child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true, detached: !inherit && process.platform !== 'win32', stdio: inherit ? 'inherit' : ['pipe', 'pipe', 'pipe'] })
     } catch (error) {
-      resolve({ code: -1, signal: null, stdout: '', stderr: String(error), timedOut: false, truncated: false, error })
+      finish({ code: -1, signal: null, stdout: '', stderr: String(error), timedOut: false, truncated: false, error })
       return
     }
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, timeoutMs)
+    timer = setTimeout(() => {
+      timedOut = true
+      killTree(child, inherit)
+      // A descendant that kept the pipes open can stop 'close' from firing; don't wait for it forever.
+      grace = setTimeout(() => finish({ code: -1, signal: 'SIGKILL', stdout, stderr, timedOut, truncated }), KILL_GRACE_MS)
+    }, timeoutMs)
     if (!inherit) {
       child.stdout.on('data', b => {
         if (stdout.length + b.length > maxStdout) { truncated = true; return }
@@ -45,8 +80,8 @@ export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, in
       if (input !== undefined) child.stdin.end(input)
       else child.stdin.end()
     }
-    child.on('error', error => { clearTimeout(timer); resolve({ code: -1, signal: null, stdout, stderr: stderr + String(error), timedOut, truncated, error }) })
-    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: code ?? -1, signal: signal ?? null, stdout, stderr, timedOut, truncated }) })
+    child.on('error', error => { finish({ code: -1, signal: null, stdout, stderr: stderr + String(error), timedOut, truncated, error }) })
+    child.on('close', (code, signal) => { finish({ code: code ?? -1, signal: signal ?? null, stdout, stderr, timedOut, truncated }) })
   })
 }
 

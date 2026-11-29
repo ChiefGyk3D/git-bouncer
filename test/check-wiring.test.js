@@ -55,6 +55,33 @@ for (const id of ['AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE']) {
   })
 }
 
+// ylove/git-bouncer#37: a runtime that ran the scan but exited nonzero or timed out must not yield a clean
+// verdict, even when a valid report was recovered from its output.
+const runtimeEnding = extra => ({ ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce), session: { name: 'x' }, ...extra }) })
+const scanWith = extra => run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck: async () => ({ findings: [], facts: {}, complete: true }), runtime: runtimeEnding(extra) })
+
+test('a valid report with a nonzero sandbox exit code is incomplete, not a pass', async () => {
+  const r = await scanWith({ exitCode: 1, timedOut: false })
+  const j = JSON.parse(r.out.trim())
+  assert.equal(j.verdict, 'incomplete')
+  assert.ok(j.findings.some(f => f.id === 'SCAN-INCOMPLETE'))
+  assert.equal(r.code, EXIT.ERROR)
+})
+
+test('a valid report from a sandbox that timed out is incomplete, not a pass', async () => {
+  const r = await scanWith({ exitCode: 0, timedOut: true })
+  const j = JSON.parse(r.out.trim())
+  assert.equal(j.verdict, 'incomplete')
+  assert.ok(j.findings.some(f => f.id === 'SCAN-INCOMPLETE'))
+  assert.equal(r.code, EXIT.ERROR)
+})
+
+test('a valid report with exit code 0 and no timeout is still a pass', async () => {
+  const r = await scanWith({ exitCode: 0, timedOut: false })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'pass')
+  assert.equal(r.code, EXIT.PASS)
+})
+
 function frame(nonce, findings = []) {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
     packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings }

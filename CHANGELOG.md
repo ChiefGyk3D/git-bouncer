@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A Rust repo is never called safe** (first step of #36; other build systems stay open). Deliberately blunt: any repo with a `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain(.toml)` or `.cargo/config(.toml)` gets `CARGO-BUILD-UNVERIFIED`, by file name only: at best `? BUILD IT IN A SANDBOX`, exit code 2. The messages say not to open the folder in an IDE on this machine (rust-analyzer runs build scripts and proc macros). Dependencies' build scripts are not analysed.
+
 ## 1.1.0
 
 .NET support, and a Codespaces sandbox for machines without Docker or Podman. Upgrade with `npm install -g git-bouncer@1.1.0`; the sandbox image is rebuilt automatically.

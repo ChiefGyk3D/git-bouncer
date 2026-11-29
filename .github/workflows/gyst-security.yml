@@ -1,0 +1,22 @@
+name: GYST security
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  security:
+    # Node repo with no runtime dependencies: pip-audit is off (empty
+    # requirements and no audit-command skips the dependency-audit job);
+    # scorecard stays off (default) and runs from the repo's own scorecard.yml.
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@0e0cef39590d96f7c10217b969ab413e88d72024 # v1.39.0
+    with:
+      codeql-languages: javascript-typescript,actions
+      pip-audit-requirements: ""
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
+      id-token: write

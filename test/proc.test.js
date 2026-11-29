@@ -1,11 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { run, trustedPathDirs, which } from '../src/proc.js'
+import { killWindowsTree, run, trustedPathDirs, which } from '../src/proc.js'
 
 const procModule = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'proc.js')).href
 
@@ -80,4 +80,54 @@ test('run() reports the signal that stopped a program, instead of a bare -1', as
   assert.equal(r.signal, 'SIGTERM')
   const ok = await run(process.execPath, ['-e', 'process.exit(3)'])
   assert.deepEqual([ok.code, ok.signal], [3, null])
+})
+
+test('run() timeout kills a descendant that holds the pipes, and returns within the bound (#38)', { skip: process.platform === 'win32' && 'POSIX process groups; Windows uses taskkill /T' }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'bouncer-run-tree-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const pidFile = path.join(root, 'descendant.pid')
+  // The descendant inherits stdout/stderr (the pipes run() reads), so 'close' can't fire while it lives.
+  const descendant = `setInterval(() => {}, 1000)`
+  const top = `
+    const { spawn } = require('node:child_process')
+    const { writeFileSync } = require('node:fs')
+    const d = spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' })
+    writeFileSync(${JSON.stringify(pidFile)}, String(d.pid))
+    setInterval(() => {}, 1000)`
+  const script = path.join(root, 'top.js')
+  writeFileSync(script, top)
+  const started = Date.now()
+  const r = await run(process.execPath, [script], { timeoutMs: 1500 })
+  const elapsed = Date.now() - started
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  t.after(() => { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } })
+  assert.equal(r.timedOut, true)
+  assert.ok(elapsed < 5000, `run() took ${elapsed} ms for a 1500 ms timeout`)
+  // Give the kernel a moment to reap, then the descendant must be gone.
+  await new Promise(res => setTimeout(res, 300))
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'descendant is still alive')
+})
+
+test('killWindowsTree starts taskkill by absolute System32 path with an args array, and falls back to child.kill', () => {
+  const calls = []
+  const handlers = {}
+  const stub = (file, args, options) => { calls.push({ file, args, options }); return { on: (ev, fn) => { handlers[ev] = fn } } }
+  const killed = []
+  const child = { pid: 4242, kill: sig => killed.push(sig) }
+  killWindowsTree(child, { spawnFn: stub, env: { SystemRoot: 'D:\\WinRoot' } })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].file, 'D:\\WinRoot\\System32\\taskkill.exe')
+  assert.deepEqual(calls[0].args, ['/T', '/F', '/PID', '4242'])
+  assert.equal(calls[0].options.cwd, 'D:\\WinRoot\\System32')
+  assert.equal(calls[0].options.shell, false)
+  handlers.error(new Error('boom'))
+  assert.deepEqual(killed, ['SIGKILL'])
+  // No SystemRoot: default folder, still absolute.
+  calls.length = 0
+  killWindowsTree(child, { spawnFn: stub, env: {} })
+  assert.equal(calls[0].file, 'C:\\Windows\\System32\\taskkill.exe')
+  // A synchronous spawn failure also falls back.
+  killed.length = 0
+  killWindowsTree(child, { spawnFn: () => { throw new Error('x') }, env: {} })
+  assert.deepEqual(killed, ['SIGKILL'])
 })
