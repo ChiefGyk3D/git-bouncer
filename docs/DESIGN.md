@@ -15,7 +15,7 @@ That's the whole interface for most people. Everything else is optional:
 |---|---|
 | `bouncer clone <url> [dir]` | ID check → sandbox pat-down → asks before cloning to your machine and installing dependencies |
 | `git bouncer <url> [dir]` | Same, as a git subcommand (the package ships a `git-bouncer` binary, and git finds `git-*` programs on your PATH automatically) |
-| `bouncer scan <url>` | Check only, never touch your disk. Exit code 0 = let in, 1 = turned away, 3 = warnings. Good for scripts. |
+| `bouncer scan <url>` | Check only, never touch your disk. Exit code 0 = let in, 1 = turned away, 3 = warnings, 2 = incomplete or an error (every .NET repo is at least incomplete). Good for scripts. |
 | `bouncer doctor` | Shows which sandbox runtimes it found and what it would use |
 | `bouncer shell-init` | Prints an opt-in shell function so `git clone <url> --bouncer` works too |
 
@@ -57,9 +57,10 @@ See [THREAT_MODEL.md](../THREAT_MODEL.md) T1–T6 for the full list and severiti
 
 1. Hardened fetch of one commit; record the commit SHA and tree hash.
 2. Git-level checks: escaping symlinks, `.git` look-alike paths, case collisions, submodules.
-3. Content checks on every file: hidden code, decode-and-execute, invisible Unicode, fake file types, executables, blockchain C2, the IOC snapshot.
+3. Content checks on every file, each decoded the way the tool that reads it decodes it (an XML declaration changes nothing for an AI agent or a shell): hidden code, decode-and-execute, invisible Unicode, fake file types, executables, blockchain C2, the IOC snapshot.
 4. Auto-run checks: VS Code tasks/settings, dev containers, AI-agent hooks and MCP configs, git hooks, build config files.
-5. Dependency checks: `.npmrc` overrides, lockfile `resolved`/`integrity`, `npm ci --ignore-scripts` (checksum verification), `npm audit signatures`, every install script in the tree, typosquats, and osv-scanner for known-malicious packages and CVEs across ecosystems.
+5. .NET checks: MSBuild files, .NET 10 file-based apps (`#:` directives) and the NuGet packages they use, read as data (see `docs/checks.md`). A .NET repo is never PASS.
+6. Dependency checks: `.npmrc` overrides, lockfile `resolved`/`integrity`, `npm ci --ignore-scripts` (checksum verification), `npm audit signatures`, every install script in the tree, typosquats, and osv-scanner for known-malicious packages and CVEs across ecosystems.
 
 The repository **cannot configure the scanner**. No ignore files or settings are read from it, because the attacker controls those files.
 
@@ -68,14 +69,15 @@ The repository **cannot configure the scanner**. No ignore files or settings are
 One JSON object per run, printed between two lines containing a random nonce chosen by the host:
 
 ```json
-{ "schema": 1, "target": { "url": "...", "commit": "<sha>", "tree": "<sha>" },
-  "packageManager": { "kind": "npm", "lockfile": "package-lock.json", "generatedLockfile": false },
+{ "schema": 1, "status": "ok", "target": { "url": "...", "commit": "<sha>", "tree": "<sha>" },
+  "packageManager": { "kind": "npm", "lockfile": "package-lock.json", "generatedLockfile": false, "dotnet": true },
+  "timings": { "clone": 812, "git": 9, "content": 240, "autorun": 31, "dotnet": 118, "dependencies": 2405 },
   "findings": [ { "id": "AUTORUN-VSCODE-FOLDEROPEN", "severity": "high", "title": "...", "detail": "...",
                   "file": ".vscode/tasks.json", "line": null, "evidence": "..." } ],
   "stats": { ... }, "tools": { ... } }
 ```
 
-Finding IDs are stable and documented in `docs/checks.md`.
+`packageManager.dotnet` is set when the repo also has .NET projects (`kind` is `dotnet` when that's all it has). Every phase in `timings` must be there for a clone to be trusted, including `dotnet`. Finding IDs are stable and documented in `docs/checks.md`.
 
 ## Dependency policy
 
