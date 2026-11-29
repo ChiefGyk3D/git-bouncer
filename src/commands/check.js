@@ -178,6 +178,7 @@ export async function check(cmd, deps) {
       // The sandbox couldn't start or run (a Codespace that never came up, a cloud build that failed to
       // queue): nothing was checked, so this is an error, said plainly, never an internal crash.
       const why = clean(String(e?.message ?? e), { max: 300 })
+      if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
       if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
@@ -235,7 +236,7 @@ export async function check(cmd, deps) {
     // 4. Clone: ask before anything touches this machine.
     out.line()
     if (dotnetOnly && report && report.status === 'ok') {
-      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
+      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
     } else if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
@@ -267,10 +268,13 @@ export async function check(cmd, deps) {
   } finally {
     for (const s of signals) process.removeListener(s, onSignal)
     await cleanup()
-    if (session && keep && runtime && !json) {
-      out.note(runtime.name === 'codespace'
-        ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
-        : `Sandbox kept: ${session.name}`)
+    // Said on stderr in --json mode too, so a kept sandbox is never a surprise.
+    if (session && keep && runtime) {
+      out.note(runtime.name !== 'codespace'
+        ? `Sandbox kept: ${session.name}`
+        : session.name
+          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
+          : `A Codespace may have been left behind while it was being created: look for "${session.displayName}" in \`gh codespace list\` and delete it with \`gh codespace delete\`. It is deleted automatically within about an hour and ten minutes.`)
     }
   }
 }

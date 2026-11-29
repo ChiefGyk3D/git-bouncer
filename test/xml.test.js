@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { parseXml, decodeXml, sniffEncoding, attr, innerText, descendants } from '../sandbox/scanner/xml.js'
-import { decode } from '../sandbox/scanner/checks/content.js'
+import { decode, textsOf } from '../sandbox/scanner/checks/content.js'
 
 const utf32 = (s, le = true) => {
   const cps = [...s].map(c => c.codePointAt(0))
@@ -70,7 +70,12 @@ test('encodings: UTF-8/16/32 byte-order marks, BOM-less UTF-16/32, and the encod
     const d = decodeXml(buf)
     assert.equal(d.encoding, enc)
     assert.ok(d.text.includes('<Exec Command="a" />'), enc)
-    assert.ok(decode(buf).includes('<Exec'), `content.js decodes ${enc} the same way`)
+    // content.js reads a file the way its consumer does: an XML reader (.nuspec, .config, ...) like this;
+    // everything else (MSBuild, AI agents, shells) by byte-order mark, else UTF-8 (1.1.0 release audit).
+    assert.ok(textsOf('x.nuspec', buf).text.includes('<Exec'), `an XML reader's file decodes ${enc} the same way`)
+    const bom = buf[0] === 0xef || buf[0] === 0xff || (buf[0] === 0 && buf[1] === 0 && buf[2] === 0xfe)
+    if (bom || enc === 'windows-1252') assert.ok(decode(buf).includes('<Exec'), `BOM or ASCII: ${enc}`)
+    else assert.ok(!decode(buf).includes('<Exec'), `no BOM: not UTF-16/32 to MSBuild or an agent (${enc})`)
   }
   assert.equal(sniffEncoding(utf32(x)), 'utf-32le')
   assert.equal(sniffEncoding(Buffer.from(x)), null)

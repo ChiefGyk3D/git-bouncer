@@ -28,6 +28,8 @@ export const OSV = Object.freeze({
   sha256: { amd64: 'fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8', arm64: '983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81' },
 })
 
+const clip = s => String(s || '').trim().split('\n').pop().slice(0, 120)
+
 export const SANDBOX_REPO = 'ylove/git-bouncer'
 export const DEVCONTAINER = '.devcontainer/sandbox/devcontainer.json'
 // SHA-256 of DEVCONTAINER as released with this version (a unit test keeps it equal to the file). The file
@@ -137,9 +139,16 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     return exec(ghBin, args, { timeoutMs: 10 * 60_000, ...o })
   }
   const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', ...SSH_OPTIONS, command], o)
-  /** The sandbox config on GitHub must be exactly the one this version was released with. */
-  const verifyConfig = async () => {
-    const r = await gh(['api', `repos/${SANDBOX_REPO}/contents/${DEVCONTAINER}?ref=${encodeURIComponent(branch)}`, '--jq', '.content'], { timeoutMs: 30_000 })
+  /** The commit the branch points at now (a Codespace is created from the branch head). */
+  const headSha = async () => {
+    const r = await gh(['api', `repos/${SANDBOX_REPO}/commits/${encodeURIComponent(branch)}`, '--jq', '.sha'], { timeoutMs: 30_000 })
+    const sha = r.code === 0 ? r.stdout.trim() : ''
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`could not look up branch ${branch} of ${SANDBOX_REPO} on GitHub, so no Codespace was created`)
+    return sha
+  }
+  /** The sandbox config at that commit must be exactly the one this version was released with. */
+  const verifyConfig = async sha => {
+    const r = await gh(['api', `repos/${SANDBOX_REPO}/contents/${DEVCONTAINER}?ref=${sha}`, '--jq', '.content'], { timeoutMs: 30_000 })
     const got = r.code === 0 ? createHash('sha256').update(Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64')).digest('hex') : null
     if (got !== DEVCONTAINER_SHA256) {
       throw new Error(`the sandbox config on GitHub (${SANDBOX_REPO}, branch ${branch}) is not the one this version of git-bouncer was released with, so no Codespace was created. Update git-bouncer, or use Docker or Podman.`)
@@ -184,7 +193,12 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
         // A Codespace created from git-bouncer's repo holds a token with the creator's access to it. For
         // someone who can push there, an exploited scanner could change the sandbox everyone else uses.
         const push = await gh(['api', `repos/${SANDBOX_REPO}`, '--jq', '.permissions.push'], { timeoutMs: 20_000 })
-        if (push.code === 0 && push.stdout.trim() === 'true' && process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER !== '1') {
+        const canPush = push.code === 0 ? push.stdout.trim() : ''
+        if (canPush !== 'true' && canPush !== 'false' && process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER !== '1') {
+          // Fail closed: without an answer, this could be a maintainer's account.
+          return { ok: false, reason: `could not check your access to ${SANDBOX_REPO} on GitHub (${clip(push.stderr) || 'no answer'})` }
+        }
+        if (canPush === 'true' && process.env.BOUNCER_CODESPACE_ALLOW_MAINTAINER !== '1') {
           return { ok: false, reason: `you can push to ${SANDBOX_REPO}, so a Codespace created from it would hold a token that can change git-bouncer itself (use Docker or Podman, or set BOUNCER_CODESPACE_ALLOW_MAINTAINER=1 to test it anyway)` }
         }
         return { ok: true }
@@ -223,7 +237,10 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     async scan({ url, ref, nonce, onSession = () => {} }) {
       if (branchProblem) throw new Error(branchProblem)
       if (branch !== 'main') onLog(`Using the sandbox config from branch ${branch} of ${SANDBOX_REPO} (BOUNCER_CODESPACE_BRANCH)`)
-      await verifyConfig()
+      // The config is checked at the branch's current commit, and the branch must still be at that commit once
+      // the Codespace exists (create builds from the branch head): a push in between means it was not checked.
+      const checked = await headSha()
+      await verifyConfig(checked)
       onLog('Creating a throwaway Codespace from git-bouncer\'s own sandbox config (about a minute)...')
       // Registered before create, by display name: an interrupt during the minute create takes still finds
       // and deletes this run's Codespace.
@@ -239,6 +256,10 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
       }
       session.name = name
       try {
+        if (await headSha().catch(() => null) !== checked) {
+          // Deleted even with --keep: nobody should look around in a VM built from a config that wasn't checked.
+          throw Object.assign(new Error(`git-bouncer's sandbox config (${SANDBOX_REPO}, branch ${branch}) changed while the Codespace was being created, so it was not used. Run the check again.`), { discardSandbox: true })
+        }
         await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })
         if (setup.code !== 0) throw new Error(`could not prepare the Codespace: ${setup.stderr.trim().split('\n').pop()}`)

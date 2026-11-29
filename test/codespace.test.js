@@ -10,8 +10,13 @@ import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, 
 const CONFIG = Buffer.from((await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n'))
 const CONFIG_B64 = CONFIG.toString('base64').replace(/.{60}/g, '$&\n')
 const isConfigLookup = args => args[0] === 'api' && String(args[1]).startsWith('repos/ylove/git-bouncer/contents/')
-/** Answers the sandbox-config lookup with the real file, and passes everything else to exec. */
-const withConfig = (exec, b64 = CONFIG_B64) => async (cmd, args, o) => (isConfigLookup(args) ? { code: 0, stdout: `${b64}\n`, stderr: '' } : exec(cmd, args, o))
+const isHeadLookup = args => args[0] === 'api' && String(args[1]).startsWith('repos/ylove/git-bouncer/commits/')
+const HEAD = 'c'.repeat(40)
+/** Answers the branch-head and sandbox-config lookups (the real file, at HEAD), and passes everything else to exec. */
+const withConfig = (exec, b64 = CONFIG_B64, head = () => HEAD) => async (cmd, args, o) => (
+  isHeadLookup(args) ? { code: 0, stdout: `${head()}\n`, stderr: '' }
+    : isConfigLookup(args) ? (String(args[1]).endsWith(`?ref=${HEAD}`) ? { code: 0, stdout: `${b64}\n`, stderr: '' } : { code: 1, stdout: '', stderr: 'HTTP 404' })
+      : exec(cmd, args, o))
 
 test('shQuote makes any value a single inert shell word', () => {
   assert.equal(shQuote("it's"), "'it'\\''s'")
@@ -63,7 +68,7 @@ test('available() explains exactly what is missing', async () => {
   assert.match((await noScope.available()).reason, /gh auth refresh -h github\.com -s codespace/)
   const notInstalled = createCodespaceRuntime({ exec: async () => ({ code: -1, stdout: '', stderr: '', error: Object.assign(new Error('x'), { code: 'ENOENT' }) }) })
   assert.match((await notInstalled.available()).reason, /not installed/)
-  assert.equal((await createCodespaceRuntime({ exec: fake({}) }).available()).ok, true)
+  assert.equal((await createCodespaceRuntime({ exec: fake({ 'api repos/ylove/git-bouncer': { code: 0, stdout: 'false\n', stderr: '' } }) }).available()).ok, true)
 })
 
 test('a failed setup still reports the Codespace so it gets deleted', async () => {
@@ -174,7 +179,7 @@ test('no Codespace is created when the sandbox config on GitHub is not the one t
     { code: 0, stdout: 'not base64 at all\n', stderr: '' },
   ]) {
     const calls = []
-    const exec = async (cmd, args) => { calls.push(args.slice(0, 2).join(' ')); return isConfigLookup(args) ? answer : { code: 0, stdout: 'x\n', stderr: '' } }
+    const exec = async (cmd, args) => { calls.push(args.slice(0, 2).join(' ')); return isHeadLookup(args) ? { code: 0, stdout: `${HEAD}\n`, stderr: '' } : isConfigLookup(args) ? answer : { code: 0, stdout: 'x\n', stderr: '' } }
     await assert.rejects(createCodespaceRuntime({ exec, startTimeoutMs: 0, sleep: async () => {} }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /not the one this version/)
     assert.ok(!calls.includes('codespace create'), 'nothing created')
   }
@@ -182,7 +187,8 @@ test('no Codespace is created when the sandbox config on GitHub is not the one t
   const seen = []
   const exec = withConfig(async (cmd, args) => { seen.push(args); return { code: 1, stdout: '', stderr: 'stop' } })
   await assert.rejects(createCodespaceRuntime({ exec: async (c, a, o) => { seen.push(a); return exec(c, a, o) }, branch: 'feature/x' }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }))
-  assert.ok(seen.some(a => isConfigLookup(a) && a[1].endsWith('?ref=feature%2Fx')))
+  assert.ok(seen.some(a => isHeadLookup(a) && a[1].endsWith('/commits/feature%2Fx')), 'the branch head is looked up')
+  assert.ok(seen.some(a => isConfigLookup(a) && a[1].endsWith(`?ref=${HEAD}`)), 'and the config is checked at that commit')
 })
 
 test('people who can push to git-bouncer are not offered a Codespace created from it (unless they opt in)', async () => {
@@ -261,4 +267,32 @@ test('BOUNCER_CODESPACE_BRANCH must be a plain branch of git-bouncer; a bad one 
   assert.match(a.reason, /BOUNCER_CODESPACE_BRANCH/)
   await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /BOUNCER_CODESPACE_BRANCH/)
   assert.equal(calls, 0, 'gh never called')
+})
+
+test('a branch that moves while the Codespace is being created means its config was not checked: refused, and deleted', async () => {
+  let heads = [HEAD, 'd'.repeat(40)]
+  const calls = []
+  const exec = withConfig(async (cmd, args) => {
+    calls.push(args.slice(0, 2).join(' '))
+    if (args[1] === 'create') return { code: 0, stdout: 'moved-xyz\n', stderr: '' }
+    if (args[0] === 'api') return { code: 0, stdout: 'Available\n', stderr: '' }
+    return { code: 0, stdout: '', stderr: '' }
+  }, CONFIG_B64, () => heads.shift() ?? 'd'.repeat(40))
+  const rt = createCodespaceRuntime({ exec })
+  await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), e => /changed while the Codespace was being created/.test(e.message) && e.session?.name === 'moved-xyz')
+  assert.ok(!calls.includes('codespace ssh'), 'nothing ran in it')
+  // A branch head that can't be looked up at all: nothing is created.
+  const none = []
+  const unknown = createCodespaceRuntime({ exec: async (cmd, args) => { none.push(args.slice(0, 2).join(' ')); return isHeadLookup(args) ? { code: 1, stdout: '', stderr: 'HTTP 502' } : { code: 0, stdout: '', stderr: '' } } })
+  await assert.rejects(unknown.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), /could not look up branch/)
+  assert.ok(!none.includes('codespace create'))
+})
+
+test('when GitHub does not say whether you can push to git-bouncer, the Codespace runtime is refused (fail closed)', async () => {
+  for (const answer of [{ code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' }, { code: 0, stdout: 'null\n', stderr: '' }, { code: 0, stdout: '\n', stderr: '' }]) {
+    const exec = async (cmd, args) => (args[0] === 'api' && args[1] === 'repos/ylove/git-bouncer' ? answer : { code: 0, stdout: '[]', stderr: '' })
+    const a = await createCodespaceRuntime({ exec }).available()
+    assert.equal(a.ok, false, JSON.stringify(answer))
+    assert.match(a.reason, /could not check your access/)
+  }
 })
