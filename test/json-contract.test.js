@@ -2,6 +2,7 @@
 // wrappers parse this output, so a change has to be deliberate (bump "schema" and the docs).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { main } from '../src/cli.js'
 import { EXIT } from '../src/verdict.js'
 import { OUTCOMES, REASON_CODES, reasonCodes, jsonResult } from '../src/json-result.js'
@@ -130,4 +131,15 @@ test('reason_codes are fixed program strings: repo-supplied ids and text never g
 test('a commit or tree that is not 40 hex characters is printed as null', () => {
   const j = JSON.parse(jsonResult({ verdict: 'pass', outcome: 'pass', target: 't', commit: 'nothex', tree: 'Z'.repeat(40) }))
   assert.equal(j.commit, null); assert.equal(j.tree, null)
+})
+
+test('scanner_version is git-bouncer\'s own version, never the scanner placeholder 0.0.0', async () => {
+  const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+  const r = await scan({ idCheck: cleanId, runtime: runtimeFor(n => frame(n, { extra: { scanner: { version: '0.0.0', iocSnapshot: 's' } } })) })
+  assert.notEqual(r.json.scanner_version, '0.0.0')
+  assert.equal(r.json.scanner_version, root)
+  const none = await scan({ idCheck: cleanId, runtime: runtimeFor(n => frame(n, { extra: { scanner: null } })) })
+  assert.equal(none.json.scanner_version, root)
+  const noReport = await scan({ idCheck: cleanId, runtime: runtimeFor('garbage') })
+  assert.equal(noReport.json.scanner_version, null)
 })

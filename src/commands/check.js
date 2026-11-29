@@ -31,6 +31,12 @@ async function runIdCheck(target, deps) {
   }
 }
 
+/** The scanner inside the sandbox ships a placeholder "0.0.0"; report git-bouncer's own version unless the report names a real one. */
+function scannerVersion(report, hostVersion) {
+  const v = report?.scanner?.version
+  return v && v !== '0.0.0' ? v : (report ? hostVersion : null)
+}
+
 /** One line about the publisher, from public GitHub metadata (all values are re-sanitized on print). */
 function describePublisher(facts) {
   const parts = []
@@ -233,7 +239,7 @@ export async function check(cmd, deps) {
       const noReport = !report || report.status !== 'ok'
       const outcome = v.verdict === 'incomplete' && noReport ? 'error' : v.verdict
       const reasons = [...all.filter(f => COVERAGE_GAPS.has(f.id)).map(f => f.id), ...(noReport ? [SANDBOX_ERROR] : []), ...(id.complete === false ? [ID_CHECK_FAILED] : [])]
-      stdout.write(`${jsonResult({ verdict: v.verdict, outcome, target: target.display, commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: report?.scanner?.version, reasons, extra: { counts: v.counts, problems, findings: all } })}\n`)
+      stdout.write(`${jsonResult({ verdict: v.verdict, outcome, target: target.display, commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: scannerVersion(report, version), reasons, extra: { counts: v.counts, problems, findings: all } })}\n`)
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode

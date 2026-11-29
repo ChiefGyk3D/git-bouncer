@@ -13,7 +13,7 @@
 | `target` | string | The repo as displayed (sanitized). |
 | `commit` | string or null | The scanned commit (40 hex characters), from the sandbox report. |
 | `tree` | string or null | That commit's tree id (40 hex characters), from the sandbox report. |
-| `scanner_version` | string or null | The sandbox scanner's version. |
+| `scanner_version` | string or null | The scanner version: the report's, or git-bouncer's own version when the report carries only the placeholder `0.0.0`. `null` when there is no report. |
 | `stage` | string | Only on early exits: `id-check` or `sandbox`. |
 | `error` | string | Only on `stage: "sandbox"`: what went wrong (sanitized). |
 | `counts` | object | Findings per severity (normal verdict only). |
