@@ -13,6 +13,7 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
+import { jsonResult, ID_CHECK_FAILED, SANDBOX_ERROR } from '../json-result.js'
 import { COVERAGE_GAPS, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
@@ -132,7 +133,7 @@ export async function check(cmd, deps) {
     if (early.verdict === 'fail') {
       out.verdict('fail', early.counts)
       out.note('Turned away at the door: nothing was downloaded.')
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'fail', stage: 'id-check', target: target.display, findings: id.findings })}\n`)
+      if (json) stdout.write(`${jsonResult({ verdict: 'fail', outcome: 'fail', target: target.display, reasons: [ID_CHECK_FAILED], extra: { stage: 'id-check', findings: id.findings } })}\n`)
       return EXIT.FAIL
     }
 
@@ -181,7 +182,7 @@ export async function check(cmd, deps) {
       if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
+      if (json) stdout.write(`${jsonResult({ verdict: 'incomplete', outcome: 'error', target: target.display, reasons: [SANDBOX_ERROR], extra: { stage: 'sandbox', error: why, findings: id.findings } })}\n`)
       return EXIT.ERROR
     }
     session = result.session
@@ -228,7 +229,11 @@ export async function check(cmd, deps) {
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
-      stdout.write(`${JSON.stringify({ verdict: v.verdict, counts: v.counts, target: target.display, commit: report?.target?.commit ?? null, problems, findings: all })}\n`)
+      // "error" means the tool could not look (no usable report); "incomplete" means it looked and some checks did not finish.
+      const noReport = !report || report.status !== 'ok'
+      const outcome = v.verdict === 'incomplete' && noReport ? 'error' : v.verdict
+      const reasons = [...all.filter(f => COVERAGE_GAPS.has(f.id)).map(f => f.id), ...(noReport ? [SANDBOX_ERROR] : []), ...(id.complete === false ? [ID_CHECK_FAILED] : [])]
+      stdout.write(`${jsonResult({ verdict: v.verdict, outcome, target: target.display, commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: report?.scanner?.version, reasons, extra: { counts: v.counts, problems, findings: all } })}\n`)
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode

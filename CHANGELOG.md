@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `--json` now prints the same envelope on every path: `schema` (1), `outcome` (`pass`, `warn`, `fail`, `incomplete` or `error`), `reason_codes` (stable strings), and `tree` and `scanner_version` next to `commit`. `incomplete` and `error` share exit code 2, and `outcome` tells them apart. Exit codes are unchanged. See [docs/json-output.md](docs/json-output.md).
+
 ## 1.1.0
 
 .NET support, and a Codespaces sandbox for machines without Docker or Podman. Upgrade with `npm install -g git-bouncer@1.1.0`; the sandbox image is rebuilt automatically.
