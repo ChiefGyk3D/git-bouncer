@@ -7,10 +7,14 @@
 // XmlReader applies to those constructs, in one linear pass:
 //  - comments and processing instructions are skipped, CDATA is text, and &lt; &#101; &#x65; are decoded;
 //  - attribute values may contain ">" (only "<" and "&" are special in them);
-//  - a DOCTYPE (which can define entities), an undeclared entity, or anything malformed is an error, so
-//    callers report the file as not checked instead of guessing;
-//  - encodings are picked the way XmlReader picks them: a byte-order mark (UTF-8/16/32), BOM-less
-//    UTF-16/32 detected from the leading "<", then the encoding="..." declaration.
+//  - an undeclared entity, or anything malformed, is an error, so callers report the file as not checked
+//    instead of guessing;
+//  - two consumers, two sets of rules (1.1.0 review round 2, C1/L3). NuGet reads .nuspec, nuget.config
+//    and packages.config from a stream with XmlReader: a byte-order mark (UTF-8/16/32), BOM-less UTF-16/32
+//    detected from the leading "<", then the encoding="..." declaration; a DOCTYPE is an error.
+//    MSBuild reads build files through a StreamReader (byte-order mark, otherwise UTF-8) into an
+//    XmlTextReader, which ignores the declared encoding, ignores a DOCTYPE (DtdProcessing.Ignore) and
+//    doesn't check character references (&#0; is allowed): decodeMsbuild() and parseXml(.., {msbuild: true}).
 // Everything is index-based (indexOf, no backtracking), so a hostile 16 MiB file is still read in linear
 // time. Elements, attributes and nesting depth are capped.
 
@@ -92,6 +96,24 @@ export function decodeXml(b) {
   return ok(d.decode(b), d.encoding)
 }
 
+/**
+ * Decode an MSBuild file the way MSBuild does (XmlReaderExtension: StreamReader(UTF-8,
+ * detectEncodingFromByteOrderMarks) + XmlTextReader over the text): a byte-order mark if there is one,
+ * otherwise UTF-8 with invalid bytes replaced. The encoding="..." declaration is ignored, so a file that
+ * declares shift_jis can't make git-bouncer read a different document than MSBuild does (review round 2, C1).
+ * @returns {{text: string, encoding: string, error: null}}
+ */
+export function decodeMsbuild(b) {
+  const n = b.length
+  const ok = (text, encoding) => ({ text, encoding, error: null })
+  if (n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return ok(b.subarray(3).toString('utf8'), 'utf-8')
+  if (n >= 4 && b[0] === 0xff && b[1] === 0xfe && b[2] === 0 && b[3] === 0) return ok(utf32(b.subarray(4), true), 'utf-32le')
+  if (n >= 4 && b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff) return ok(utf32(b.subarray(4), false), 'utf-32be')
+  if (n >= 2 && b[0] === 0xff && b[1] === 0xfe) return ok(new TextDecoder('utf-16le').decode(b.subarray(2)), 'utf-16le')
+  if (n >= 2 && b[0] === 0xfe && b[1] === 0xff) return ok(new TextDecoder('utf-16be').decode(b.subarray(2)), 'utf-16be')
+  return ok(new TextDecoder('utf-8').decode(b), 'utf-8')
+}
+
 // --- parsing ---------------------------------------------------------------------------------------
 
 const isWs = c => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d
@@ -100,17 +122,20 @@ const isNameChar = c => isNameStart(c) || (c >= 0x30 && c <= 0x39) || c === 0x2d
 
 const NAMED = { lt: '<', gt: '>', amp: '&', quot: '"', apos: '\'' }
 
-function charRef(ref) {
+function charRef(ref, lax) {
   let cp
   if (/^#x[0-9a-fA-F]{1,6}$/.test(ref)) cp = Number.parseInt(ref.slice(2), 16)
   else if (/^#[0-9]{1,7}$/.test(ref)) cp = Number.parseInt(ref.slice(1), 10)
   else return null
   const legal = cp === 0x9 || cp === 0xa || cp === 0xd || (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0x10ffff)
-  return legal ? String.fromCodePoint(cp) : null
+  if (legal) return String.fromCodePoint(cp)
+  // XmlTextReader (Normalization off, as MSBuild uses it) accepts any character reference: &#0; included.
+  if (lax && cp <= 0x10ffff) return cp >= 0xd800 && cp <= 0xdfff ? '\ufffd' : String.fromCodePoint(cp)
+  return null
 }
 
 /** Decode entity and character references. Linear: each "&" looks at most 12 characters ahead. */
-export function decodeEntities(s) {
+export function decodeEntities(s, lax = false) {
   let amp = s.indexOf('&')
   if (amp === -1) return s
   let out = ''
@@ -121,7 +146,7 @@ export function decodeEntities(s) {
     for (let k = amp + 1; k < s.length && k <= amp + 12; k++) if (s.charCodeAt(k) === 0x3b) { semi = k; break }
     if (semi === -1) throw new XmlError('a "&" that is not a valid reference')
     const ref = s.slice(amp + 1, semi)
-    const v = Object.hasOwn(NAMED, ref) ? NAMED[ref] : charRef(ref)
+    const v = Object.hasOwn(NAMED, ref) ? NAMED[ref] : charRef(ref, lax)
     if (v === null) throw new XmlError(`it uses an undeclared entity &${ref.slice(0, 12)};`)
     out += v
     i = semi + 1
@@ -139,10 +164,13 @@ export function decodeEntities(s) {
 /**
  * Parse an XML document. Never throws for bad input.
  * @param {string} input
+ * @param {{msbuild?: boolean, maxElements?: number, maxAttributes?: number, maxDepth?: number}} [limits]
+ *   msbuild: MSBuild's XmlTextReader rules: a DOCTYPE before the root is skipped (DtdProcessing.Ignore;
+ *   entities it declares are still undeclared), and character references are not range-checked.
  * @returns {{root: XmlElement|null, error: string|null}} On an error, `root` is whatever was read so far.
  */
 export function parseXml(input, limits = {}) {
-  const { maxElements, maxAttributes, maxDepth } = { ...XML_LIMITS, ...limits }
+  const { maxElements, maxAttributes, maxDepth, msbuild = false } = { ...XML_LIMITS, ...limits }
   let text = String(input)
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
   if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n') // XML end-of-line handling
@@ -160,7 +188,21 @@ export function parseXml(input, limits = {}) {
     return j
   }
   const addText = s => {
-    if (cur === doc) { if (/[^ \t\n]/.test(s)) fail('there is text outside the root element') } else cur.text += decodeEntities(s)
+    if (cur === doc) { if (/[^ \t\n]/.test(s)) fail('there is text outside the root element') } else cur.text += decodeEntities(s, msbuild)
+  }
+  /** The end of a DOCTYPE: its internal subset ([...]) may hold quoted strings, comments and ">" (linear). */
+  const doctypeEnd = start => {
+    let q = null
+    let depth = 0
+    for (let j = start; j < n; j++) {
+      const c = text[j]
+      if (q) { if (c === q) q = null; continue }
+      if (c === '"' || c === '\'') q = c
+      else if (c === '<' && text.startsWith('<!--', j)) { const e = text.indexOf('-->', j + 4); if (e === -1) return -1; j = e + 2 } else if (c === '[') depth++
+      else if (c === ']') depth--
+      else if (c === '>' && depth <= 0) return j
+    }
+    return -1
   }
   try {
     let i = 0
@@ -186,6 +228,12 @@ export function parseXml(input, limits = {}) {
         const e = text.indexOf('?>', lt + 2)
         if (e === -1) fail('a processing instruction is never closed')
         i = e + 2
+        continue
+      }
+      if (msbuild && text.startsWith('<!DOCTYPE', lt) && cur === doc && !doc.children.length) {
+        const e = doctypeEnd(lt + 9)
+        if (e === -1) fail('a DOCTYPE is never closed')
+        i = e + 1
         continue
       }
       if (text.startsWith('<!', lt)) fail(text.startsWith('<!DOCTYPE', lt) ? 'it has a DOCTYPE, which can define entities' : 'it has a "<!" that is not a comment or CDATA')
@@ -235,7 +283,7 @@ export function parseXml(input, limits = {}) {
         if (seen.size > maxAttributes) fail(`an element has more than ${maxAttributes} attributes`)
         const key = aname.toLowerCase()
         if (!el.attrs.has(key)) el.attrs.set(key, [])
-        el.attrs.get(key).push(decodeEntities(raw.replace(/[\t\n]/g, ' ')))
+        el.attrs.get(key).push(decodeEntities(raw.replace(/[\t\n]/g, ' '), msbuild))
         j = close + 1
       }
       cur.children.push(el)

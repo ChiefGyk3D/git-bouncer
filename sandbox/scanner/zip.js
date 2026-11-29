@@ -105,13 +105,17 @@ function parseZip(buf, { maxEntries = ZIP_LIMITS.maxEntries } = {}) {
     if (flags & 0x1) fail('encrypted archives are not supported')
     if (startDisk !== 0) fail('multi-disk archives are not supported')
     if (csize === 0xffffffff || size === 0xffffffff || localOffset === 0xffffffff) fail('ZIP64 archives are not supported')
-    // bit 11: UTF-8 names. Otherwise CP437, which is close enough to latin1 for matching folder names.
-    const name = buf.toString(flags & 0x800 ? 'utf8' : 'latin1', p + CENTRAL_SIZE, p + CENTRAL_SIZE + nameLen)
+    // bit 11: UTF-8 names. Without it, .NET (Core) still decodes names as UTF-8 and .NET Framework as the
+    // OEM code page (CP437): `names` has every reading, so a lookup matches whichever one NuGet makes
+    // (review round 2, H7). `name` is the first.
+    const raw = buf.subarray(p + CENTRAL_SIZE, p + CENTRAL_SIZE + nameLen)
+    const names = flags & 0x800 ? [raw.toString('utf8')] : [...new Set([raw.toString('utf8'), cp437(raw), raw.toString('latin1')])]
+    const name = names[0]
 
     if (localOffset + LOCAL_SIZE > cdOffset || buf.readUInt32LE(localOffset) !== SIG_LOCAL) fail(`the local header of an entry is missing or out of bounds`)
     const dataStart = localOffset + LOCAL_SIZE + buf.readUInt16LE(localOffset + 26) + buf.readUInt16LE(localOffset + 28)
     if (dataStart + csize > cdOffset) fail('an entry\'s data runs into the central directory')
-    entries.push({ name, method, size, csize, crc, flags, localOffset, dataStart, centralPos: p, centralLen: end - p })
+    entries.push({ name, names, method, size, csize, crc, flags, localOffset, dataStart, centralPos: p, centralLen: end - p })
     p = end
   }
   if (p !== eocd) fail('the central directory has data the archive does not account for')
@@ -196,6 +200,10 @@ export function readEntry(buf, e, { maxEntryBytes = ZIP_LIMITS.maxEntryBytes } =
   if (crc32(out) !== e.crc) fail('an entry\'s checksum (CRC) does not match')
   return out
 }
+
+// The upper half of code page 437 (the zip format's default for names without the UTF-8 flag).
+const CP437_HIGH = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0'
+const cp437 = b => { let out = ''; for (const c of b) out += c < 0x80 ? String.fromCharCode(c) : CP437_HIGH[c - 0x80]; return out }
 
 /**
  * Open an archive and read entries under a total budget.
