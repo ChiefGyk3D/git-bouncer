@@ -108,7 +108,7 @@ Known-malware and known-vulnerability lookups use [osv-scanner](https://github.c
 | `LOCK-OUT-OF-SYNC` | medium | `package.json` and the lockfile disagree, so the exact tree couldn't be verified. |
 | `LOCK-UNPARSABLE`, `LOCK-RESOLVED-ODD` | medium | The lockfile is broken or points somewhere unusual. |
 | `YARN-PATH` | medium / high | Yarn would run a JavaScript file from the repo on every command. Medium for Berry's `yarnPath`, including the standard `.yarn/releases/yarn-x.y.z.cjs`: that file is repo-controlled code, not checked against a real Yarn release. High for classic `.yarnrc` `yarn-path`. Also any mention of `yarn-path`/`yarnPath` however it is quoted or escaped, and Berry `plugins` (repo JavaScript Yarn loads on every command, medium). |
-| `NPMRC-SCOPED-REGISTRY` | medium | Some scopes come from a third-party registry (common for paid packages like Font Awesome Pro). |
+| `NPMRC-SCOPED-REGISTRY` | medium | Some scopes come from a third-party registry, in `.npmrc` or `.yarnrc` (common for paid packages like Font Awesome Pro). |
 | `BUNFIG-PRELOAD` | medium | `bunfig.toml` preloads scripts before your code runs. |
 | `PY-INDEX-OVERRIDE` | medium | A requirements file adds or replaces the Python package index (dependency confusion). |
 | `NPMRC-TOKEN` | medium | An npm auth token is committed (poor hygiene, possibly stolen). |

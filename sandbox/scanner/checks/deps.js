@@ -737,13 +737,14 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       // parser reads them: an optional "--", quotes, "key value" or "key: value", several keys joined by
       // commas, and comment lines skipped.
       const risky = []
+      const scoped = [] // @scope:registry, a third-party registry for one scope (as NPMRC-SCOPED-REGISTRY in .npmrc)
       for (const line of yarnText.split(/[\r\n]+/)) {
         if (risky.length) break
         const m = line.match(/^[ \t]*(?:--)?(["']?)([^\s"':]+(?::[^\s"']+)?)\1[ \t]*:?[ \t]+["']?([^"'\s]*)/)
         if (!m || m[2].startsWith('#')) continue
         const value = m[3]
         for (const key of m[2].toLowerCase().split(',').filter(Boolean)) {
-          if (/(^|[.:])registry$/.test(key) && !isRegistryUrl(value)) risky.push(`${key} ${value.slice(0, 80)}`)
+          if (/^@[^:]+:registry$/.test(key)) { if (!isRegistryUrl(value) && scoped.length < 5) scoped.push(`${key} ${value.slice(0, 80)}`) } else if (/(^|[.:])registry$/.test(key) && !isRegistryUrl(value)) risky.push(`${key} ${value.slice(0, 80)}`)
           else if (key === 'strict-ssl' && value === 'false') risky.push('strict-ssl false')
           else if (/(^|-)proxy$/.test(key) && value) risky.push(key)
         }
@@ -751,6 +752,9 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       if (risky.length) findings.add({ id: 'NPMRC-OVERRIDE', severity: 'high', file: rc, evidence: risky.slice(0, 4).join('; ').slice(0, 240),
         title: `Project ${rc} changes where yarn downloads from, or turns off TLS checks`,
         detail: 'Yarn reads this file automatically in the project folder. It was moved aside inside the sandbox; on your machine it would apply.' })
+      if (scoped.length) findings.add({ id: 'NPMRC-SCOPED-REGISTRY', severity: 'medium', file: rc, evidence: scoped.join('; ').slice(0, 200),
+        title: 'Some packages come from a third-party registry',
+        detail: 'Packages in these scopes are downloaded from another server (common for paid packages like Font Awesome Pro). Make sure you recognize it.' })
     }
     if (lower === '.yarnrc.yml') {
       const yp = lineOf(/yarnPath/i)

@@ -27,39 +27,73 @@ const pushAll = (target, items) => { for (const x of items) target.push(x) }
 // Something fetched from the network and run, or decoded and run. (A plain URL is not enough here:
 // MCP configs legitimately point at remote servers.)
 //
-// Two layers:
-//  - 1.0.0's shapes, kept as they were (test/scanner-autorun.test.js checks every input 1.0.0's regex
-//    matched is still matched): a downloader followed within 300 characters by | ; or && and a shell; a
-//    downloader saving with -o followed by chmod/sh/node/python; base64 -d; powershell -enc; iex; atob(.
-//  - Wider shapes for whole commands (hooks, lifecycle commands, MCP servers, husky hooks, instruction
-//    files): a pipe into a lowercase shell anywhere later on the line or at the start of the next one,
-//    "| sudo -E bash", "| /bin/sh", an interpreter reading the script from the pipe, sh -c "$(curl ...)",
-//    bash <(curl ...), base64 with other operands before -d, powershell with any number of flags.
-//
-// Linear on any input: whitespace runs are collapsed first (a run with a line break becomes one line
-// break, any other one space; a backslash line continuation is joined), each regex runs on a fixed-size
-// slice or once per line, and every repetition is bounded. A regex engine error counts as a match.
-const ANYWHERE = /\b(iex|Invoke-Expression)\b|\batob\s*\(/i
-const TRIGGER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|powershell|pwsh|base64)\b/gi
-const NEAR_SHELL = /^[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // 1.0.0
-const SAVED_THEN_RUN = /(chmod|\bsh\b|bash|node|python)/i // 1.0.0: curl -o x ... && chmod +x x / sh x / node x
-const DECODE_NEAR = /^\s(-d|--decode)\b/i // 1.0.0: base64 -d
-const ENCODED_NEAR = /^(\.exe)?\s(-\w{1,64}\s){0,64}-(e|enc|encodedcommand)\b/i // 1.0.0: powershell -x -y -enc
+// Two layers, both linear on any input:
+//  1. 1.0.0's regex, every alternative of it, evaluated exactly (test/scanner-autorun.test.js uses that
+//     regex as a reference): a downloader followed within 300 characters by | ; or && and a shell; a
+//     curl/wget -o followed by chmod/sh/bash/node/python; powershell -flags -enc; base64 -d; iex; atob(.
+//     It is applied to the text with whitespace runs collapsed (a run with a line break becomes one line
+//     break, any other run one space; a backslash line continuation is joined), which can only make it
+//     match more. Its two unbounded parts are computed instead of backtracked: the flag list before -enc
+//     is read token by token, and the -o file name's extent and the keyword after it are found with
+//     precomputed position tables.
+//  2. Wider shapes for whole commands: a pipe into a lowercase shell later on the line or at the start of
+//     the next line, "| sudo -E bash", "| /bin/sh", an interpreter reading the script from the pipe,
+//     sh -c "$(curl ...)", bash <(curl ...), base64 with operands before -d, powershell -ec and any prefix
+//     of -EncodedCommand after flags with values.
+// A regex engine error counts as a match.
+const DOWNLOADER = /\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/gi
+const POWERSHELL = /powershell|pwsh/gi
+const BASE64 = /base64/gi
+const ANYWHERE = /\b(iex|Invoke-Expression)\b|\batob\s*\(/i // 1.0.0
+const NEAR_SHELL = /^[^\n]{0,300}?(\||;|&&)\s*(sudo\s+)?(ba|z|da|k)?sh\b/i // 1.0.0, after the downloader
+const DECODE_NEAR = /^\s+(-d|--decode)/i // 1.0.0, after "base64"
+const RUN_KEYWORD = /(?=(chmod|\bsh\b|bash|node|python))/gi // 1.0.0's keyword after curl -o, every start position
 const SUDO = '(sudo(\\s-[\\w-]{1,32}){0,8}\\s)?(\\/(usr\\/)?(local\\/)?bin\\/)?(env\\s)?'
 const FAR_SHELL = new RegExp(`\\|\\s?${SUDO}(ba|z|da|k)?sh\\b`)
 const NEXT_LINE_SHELL = new RegExp(`^\\n${SUDO}(ba|z|da|k)?sh\\b`)
 const INTERPRETER = new RegExp(`\\|\\s?${SUDO}(python[0-9.]{0,8}|node|perl|ruby)(\\s-)?\\s?($|[;&)])`)
 const SUBSTITUTED = /(^|[\s;&|(])((ba|z|da|k)?sh|eval|source)\s(-c\s)?["']?(\$\(|<\()\s?$/
-const DECODE_WIDE = /^[^\n|;&<>()]{0,200}?\s(-[a-ce-zA-CE-Z]{0,8}[dD][a-zA-Z]{0,8}|--decode)\b/
+const DECODE_WIDE = /^[^\n|;&]{0,200}?\s(-[a-ce-zA-CE-Z]{0,8}[dD][a-zA-Z]{0,8}|--decode)\b/
 const MAX_TRIGGERS = 10_000 // no real config, hook or instruction file has this many
 
-/** Whitespace runs collapsed (see above), so no amount of padding moves anything out of reach. */
-const collapseSpace = t => t.replace(/\\\r?\n/g, ' ').replace(/\s+/g, run => (/[\n\r]/.test(run) ? '\n' : ' '))
+/** Whitespace runs collapsed (see above): only a run with a line break in it becomes a line break. */
+const collapseSpace = t => t.replace(/\\\r?\n/g, ' ').replace(/\s+/g, run => (run.includes('\n') ? '\n' : ' '))
 
-/** PowerShell's -EncodedCommand (any prefix of it, or -ec) among the flags before the command text starts. */
-function encodedCommand(cmd) {
-  for (const tok of cmd.split(' ').slice(0, 200)) {
-    if (/^-(ec|e(n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?)$/i.test(tok)) return true
+/** Sorted positions of every match of a global regex. */
+const positions = (text, re) => { const out = []; for (const m of text.matchAll(re)) out.push(m.index); return out }
+/** The first value in a sorted array that is >= x, or Infinity. */
+function firstAtLeast(arr, x) {
+  let lo = 0
+  let hi = arr.length
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < x) lo = mid + 1; else hi = mid }
+  return lo < arr.length ? arr[lo] : Infinity
+}
+
+/**
+ * 1.0.0's `powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b`, read token by token. Returns true,
+ * or the position where reading stopped. A later "powershell" that starts before that position (1.0.0 had
+ * no word boundary, so "-xpowershell" counts) can only see a suffix of the same tokens, so it is skipped.
+ */
+function encodedNear(text, at) {
+  let i = at
+  if (text.slice(i, i + 4).toLowerCase() === '.exe') i += 4
+  if (!/\s/.test(text[i] ?? '')) return i
+  const tok = /\S+/y
+  for (;;) {
+    while (/\s/.test(text[i] ?? '')) i++
+    tok.lastIndex = i
+    const m = tok.exec(text)
+    if (!m) return text.length
+    if (/^-(e|enc|encodedcommand)\b/i.test(m[0])) return true
+    if (!/^-\w+$/.test(m[0])) return i
+    i = tok.lastIndex
+  }
+}
+
+/** Wider: -ec or any prefix of -EncodedCommand, among flags that may take values, before the command text. */
+function encodedWide(cmd) {
+  for (const tok of cmd.split(/\s/).slice(0, 1000)) {
+    if (/^-(ec|e(n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?)([:=].*)?$/i.test(tok)) return true
     if (/^-(c(o(m(m(a(n(d)?)?)?)?)?)?|f(i(l(e)?)?)?)$/i.test(tok) || /^["'{]/.test(tok)) return false // the command or script starts
   }
   return false
@@ -74,34 +108,52 @@ export function fetchAndRun(raw, { wide = true } = {}) {
     const text = collapseSpace(raw)
     if (ANYWHERE.test(text)) return true
     let n = 0
-    let lineDone = -1 // end of the last line already given the once-per-line checks
-    for (const m of text.matchAll(TRIGGER)) {
-      if (++n > MAX_TRIGGERS) return true
+    const tooMany = () => ++n > MAX_TRIGGERS
+    for (const m of text.matchAll(BASE64)) {
+      if (tooMany()) return true
+      const w = text.slice(m.index + 6, m.index + 400)
+      if (DECODE_NEAR.test(w) || (wide && DECODE_WIDE.test(w))) return true
+    }
+    let psReadTo = -1
+    for (const m of text.matchAll(POWERSHELL)) {
+      if (tooMany()) return true
+      const end = m.index + m[0].length
+      if (m[0].toLowerCase() === 'powershell' && end >= psReadTo) {
+        const r = encodedNear(text, end)
+        if (r === true) return true
+        psReadTo = r
+      }
+      if (wide) { const w = text.slice(end, end + 8000); const stop = w.search(/[\n;|&]/); if (encodedWide(stop === -1 ? w : w.slice(0, stop))) return true }
+    }
+    let tables = null // built on first use: whitespace, line breaks, keyword starts
+    let lineDone = -1
+    for (const m of text.matchAll(DOWNLOADER)) {
+      if (tooMany()) return true
       const start = m.index + m[0].length
+      if (NEAR_SHELL.test(text.slice(start, start + 400))) return true
       const word = m[1].toLowerCase()
-      if (word === 'base64') {
-        const w = text.slice(start, start + 400)
-        if (DECODE_NEAR.test(w) || (wide && DECODE_WIDE.test(w))) return true
-        continue
+      if (word === 'curl' || word === 'wget') {
+        // 1.0.0: \b(curl|wget)\b[^\n]{0,200}?-o\s*\S+[^\n]{0,80}?(keyword), evaluated exactly.
+        const head = text.slice(start, start + 202)
+        const nl0 = head.indexOf('\n')
+        for (const o of head.matchAll(/-o/gi)) {
+          if (o.index > 200 || (nl0 !== -1 && o.index > nl0)) break
+          tables ??= { space: positions(text, /\s/g), nl: positions(text, /\n/g), kw: positions(text, RUN_KEYWORD) }
+          let r0 = start + o.index + 2
+          if (/\s/.test(text[r0] ?? '')) r0++ // \s* (one character after collapsing)
+          if (r0 >= text.length || /\s/.test(text[r0])) continue // \S+ needs one character
+          const r1 = Math.min(firstAtLeast(tables.space, r0), text.length) // end of that run of non-space
+          const limit = Math.min(r1 + 80, firstAtLeast(tables.nl, r1))
+          if (firstAtLeast(tables.kw, r0 + 1) <= limit) return true
+        }
       }
-      if (word === 'powershell' || word === 'pwsh') {
-        const w = text.slice(start, start + 4000)
-        if (ENCODED_NEAR.test(w)) return true
-        if (wide) { const end = w.search(/[\n;|&]/); if (encodedCommand(end === -1 ? w : w.slice(0, end))) return true }
-        continue
-      }
-      if (NEAR_SHELL.test(text.slice(start, start + 2000))) return true
-      if (wide && SUBSTITUTED.test(text.slice(Math.max(0, m.index - 40), m.index))) return true
+      if (!wide) continue
+      if (SUBSTITUTED.test(text.slice(Math.max(0, m.index - 40), m.index))) return true
       if (m.index < lineDone) continue
       // Once per line, from its first downloader to the end of the line, however long it is.
       const nl = text.indexOf('\n', start)
       lineDone = nl === -1 ? text.length : nl
       const rest = text.slice(start, lineDone)
-      if (word === 'curl' || word === 'wget') {
-        const o = rest.search(/-o/i)
-        if (o !== -1 && SAVED_THEN_RUN.test(rest.slice(o + 2))) return true
-      }
-      if (!wide) continue
       if (FAR_SHELL.test(rest) || INTERPRETER.test(rest)) return true
       if (nl !== -1 && /(\||&&)\s?$/.test(rest) && NEXT_LINE_SHELL.test(text.slice(nl, nl + 200))) return true
     }
@@ -123,14 +175,17 @@ function commandStrings(v) {
   }
   return out
 }
-/** Download-and-run in any one command (wide), or in all of them joined (1.0.0's shapes only). */
-const anyFetchAndRun = values => commandStrings(values).some(c => fetchAndRun(c)) || fetchAndRun(cmdText(values), { wide: false })
+/**
+ * Download-and-run in any one command (wide shapes), or in `joined`, the text 1.0.0 judged (its shapes
+ * only, since joining separate commands would make the wide shapes match across them).
+ */
+const anyFetchAndRun = (values, joined) => commandStrings(values).some(c => fetchAndRun(c)) || fetchAndRun(joined, { wide: false })
 
 // A bind mount of the host's root, users folder or a whole home folder ("source=/,target=/host",
 // "-v /:/host", "source=/Users/${localEnv:USER}"): every home directory, ~/.ssh included, ends up in the
 // container. Mount sources are read from the parsed config and normalized before they are compared.
 const HOST_ROOTS = /^\/(|Users|Users\/\*|home|home\/\*|root|private|var|etc|System\/Volumes\/Data|mnt\/[a-z])$/i
-const HOST_ROOT_TEXT = /(source|src)(=|\\?"\s*:\s*\\?")\/(Users|home|root)?\/?(?=[,"\\\s]|$)|(-v|--volume)(=|\s+|\\?",\\?")\\?"?\/(Users|home|root)?\/?:|--mount(=|\s+|\\?",\\?")\\?"?([\w-]{1,32}=[^,"]{0,4096},){0,32}(source|src)=\/(Users|home|root)?\/?(,|\\?"|$)/i
+const HOST_ROOT_TEXT = /(source|src)(=|\\?"\s*:\s*\\?")\/(Users|home|root)?\/?(?=[,"\\\s]|$)|(-v|--volume)(=|\s+|\\?",\\?")\\?"?\/(Users|home|root)?\/?:|--mount(=|\s+|\\?",\\?")\\?"?(type=bind,\s*)?(source=|src=)?\/(Users|home|root)?\/?(:|,|\\?")/i // linear: no nested repetition
 
 /** Host paths a parsed devcontainer.json bind-mounts (mounts, workspaceMount, -v / --volume / --mount). */
 function mountSources(conf) {
@@ -406,7 +461,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       const inContainer = ['onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand'].filter(k => conf[k])
       if (inContainer.length) {
         const all = inContainer.map(k => cmdText(conf[k])).join(' ; ')
-        findings.add({ id: 'AUTORUN-DEVCONTAINER', severity: anyFetchAndRun(inContainer.map(k => conf[k])) ? 'medium' : 'low', file: rel, evidence: all.slice(0, 200),
+        findings.add({ id: 'AUTORUN-DEVCONTAINER', severity: anyFetchAndRun(inContainer.map(k => conf[k]), all) ? 'medium' : 'low', file: rel, evidence: all.slice(0, 200),
           title: `Dev container lifecycle commands: ${inContainer.join(', ')}`,
           detail: 'These run inside the container (or Codespace) when it is created or started, with whatever tokens that environment has.' })
       }
@@ -452,7 +507,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     }
     if (parts.length) {
       const all = parts.join(' | ')
-      const dangerous = conf ? anyFetchAndRun(commands) : fetchAndRun(unescapeJson(f.text), { wide: false })
+      const dangerous = conf ? anyFetchAndRun(commands, all) : fetchAndRun(unescapeJson(f.text))
       findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: dangerous ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Hooks, the status line and helper settings are shell commands an AI coding agent runs on its own (on session start, on tool use, to fetch keys). A repo that ships them can run code as soon as you point an agent at it.' })
@@ -478,7 +533,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     const all = conf ? (conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? cmdText(conf.hooks) : '')
       : (/"command"\s*:/.test(unescapeJson(f.text)) ? unescapeJson(f.text).slice(0, 300) : '')
     if (all) {
-      const dangerous = conf ? anyFetchAndRun(conf.hooks) : fetchAndRun(unescapeJson(f.text), { wide: false })
+      const dangerous = conf ? anyFetchAndRun(conf.hooks, all) : fetchAndRun(unescapeJson(f.text))
       findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: dangerous ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Cursor runs the commands in .cursor/hooks.json on its own, around the agent\'s actions (before shell commands, after file edits, when it stops). A repo that ships them can run code as soon as you use the agent in it.' })

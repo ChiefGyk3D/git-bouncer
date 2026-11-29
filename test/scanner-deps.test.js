@@ -598,3 +598,9 @@ test('.npmrc cache= and replace-registry-host=npmjs (the default) are not flagge
   const r = await deps({ 'package.json': '{"name":"app"}', '.npmrc': 'cache=.npm-cache\nreplace-registry-host=npmjs\n' })
   assert.ok(!r.some(f => f.id === 'NPMRC-OVERRIDE'), ids(r))
 })
+
+test('a scoped registry in .yarnrc is a warning, as in .npmrc, not a failure', async () => {
+  const r = await deps({ 'package.json': '{"name":"app"}', '.yarnrc': '"@fortawesome:registry" "https://npm.fontawesome.com/"\n' })
+  assert.ok(r.some(f => f.id === 'NPMRC-SCOPED-REGISTRY' && f.severity === 'medium'), ids(r))
+  assert.ok(!r.some(f => f.id === 'NPMRC-OVERRIDE'), ids(r))
+})
