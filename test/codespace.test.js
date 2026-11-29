@@ -5,8 +5,10 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, DEVCONTAINER_SHA256, SSH_OPTIONS, validBranch, scannerCopyScript } from '../src/runtimes/codespace.js'
 
-// The real sandbox config, as GitHub's contents API returns it (base64, wrapped).
-const CONFIG_B64 = (await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url))).toString('base64').replace(/.{60}/g, '$&\n')
+// The real sandbox config as committed (a Windows checkout may have turned its LFs into CRLFs; GitHub serves
+// the committed bytes), and as GitHub's contents API returns it (base64, wrapped).
+const CONFIG = Buffer.from((await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n'))
+const CONFIG_B64 = CONFIG.toString('base64').replace(/.{60}/g, '$&\n')
 const isConfigLookup = args => args[0] === 'api' && String(args[1]).startsWith('repos/ylove/git-bouncer/contents/')
 /** Answers the sandbox-config lookup with the real file, and passes everything else to exec. */
 const withConfig = (exec, b64 = CONFIG_B64) => async (cmd, args, o) => (isConfigLookup(args) ? { code: 0, stdout: `${b64}\n`, stderr: '' } : exec(cmd, args, o))
@@ -162,7 +164,7 @@ test('the scanner is copied in over ssh as base64, not with scp (small images ha
 })
 
 test('DEVCONTAINER_SHA256 is the hash of the sandbox config this version ships', async () => {
-  assert.equal(createHash('sha256').update(await readFile(new URL(`../${DEVCONTAINER}`, import.meta.url))).digest('hex'), DEVCONTAINER_SHA256)
+  assert.equal(createHash('sha256').update(CONFIG).digest('hex'), DEVCONTAINER_SHA256)
 })
 
 test('no Codespace is created when the sandbox config on GitHub is not the one this version was released with', async () => {
